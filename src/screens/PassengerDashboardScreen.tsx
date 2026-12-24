@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
     StyleSheet,
     Text,
@@ -18,10 +18,22 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { auth, db } from '../config/firebase';
 import { collection, query, where, getDocs, doc, addDoc, getDoc, updateDoc, onSnapshot } from 'firebase/firestore';
 import { calculateRoute, CITY_NAMES } from '../utils/routing';
-import { calculateSuggestedPrice } from '../utils/pricing';
+import {
+    calculateCorridorShapleyBreakdown,
+    calculateSuggestedPrice,
+    calculateUrbanRideFareTL,
+} from '../utils/pricing';
+import {
+    CandidateDriver,
+    GeoPoint,
+    MatchingPassengerRequest,
+    rankDriversForSinglePassenger,
+    solveOptimalDriverMatching,
+} from '../algorithms';
+import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 
 import * as Location from 'expo-location';
-import MapView, { Marker } from 'react-native-maps';
+import MapView, { Marker, Polyline } from 'react-native-maps';
 
 type PassengerTabType = 'Ara' | 'Biletlerim' | 'Harita' | 'Cuzdan' | 'Profil';
 
@@ -70,6 +82,9 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [activeDrivers, setActiveDrivers] = useState<any[]>([]);
     const [selectedMapDriver, setSelectedMapDriver] = useState<any>(null);
     const [mapDestination, setMapDestination] = useState('');
+    const [mapDestinationCoord, setMapDestinationCoord] = useState<GeoPoint | null>(null);
+    const [demoFleetEnabled, setDemoFleetEnabled] = useState(false);
+    const [matchingSummary, setMatchingSummary] = useState<string | null>(null);
     const [currentInstantRide, setCurrentInstantRide] = useState<any>(null);
 
     useEffect(() => {
@@ -226,12 +241,32 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 collection(db, 'Trips'),
                 where('status', '==', 'Aktif')
             );
-            const querySnapshot = await getDocs(q);
+            const [querySnapshot, approvedResSnap] = await Promise.all([
+                getDocs(q),
+                getDocs(query(collection(db, 'Reservations'), where('status', '==', 'Onaylandı'))),
+            ]);
+
+            const bookingsByTrip: Record<string, Array<{ origin: string; destination: string }>> = {};
+            approvedResSnap.forEach((rDoc) => {
+                const rData = rDoc.data();
+                if (rData.tripId && rData.tripInfo?.origin && rData.tripInfo?.destination) {
+                    if (!bookingsByTrip[rData.tripId]) bookingsByTrip[rData.tripId] = [];
+                    bookingsByTrip[rData.tripId].push({
+                        origin: rData.tripInfo.origin,
+                        destination: rData.tripInfo.destination,
+                    });
+                }
+            });
+
             const results: any[] = [];
 
             querySnapshot.forEach((docSnap) => {
                 const data = docSnap.data();
-                const route: string[] = data.route || [];
+                const route: string[] =
+                    Array.isArray(data.route) && data.route.length >= 2
+                        ? data.route
+                        : calculateRoute(data.origin, data.destination).path;
+                const totalSeats = data.totalSeats ?? 3;
                 const availableSeats = data.availableSeats ?? 3;
 
                 if (availableSeats <= 0) return;
@@ -241,7 +276,6 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 const directMatch = data.origin === searchOrigin && data.destination === searchDestination;
 
                 // 2. Eğer ara durakları varsa (route dizisi), sırasıyla yol üzerinde mi diye bakalım
-                // origin'in route içerisindeki indeksi < destination'ın indeksi olmalı
                 const originIndex = route.indexOf(searchOrigin);
                 const destIndex = route.indexOf(searchDestination);
                 const routeMatch = originIndex !== -1 && destIndex !== -1 && originIndex < destIndex;
@@ -250,18 +284,42 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     const isSegment = !directMatch;
                     const { distance } = calculateRoute(searchOrigin, searchDestination);
                     const suggestedPrice = calculateSuggestedPrice(distance, data.vehicleType || 'Sedan');
+                    const basePrice = isSegment && suggestedPrice > 0 ? suggestedPrice : data.price;
+
+                    const existingBookings = [...(bookingsByTrip[docSnap.id] || [])];
+                    const impliedOccupied = Math.max(0, totalSeats - availableSeats);
+                    while (existingBookings.length < impliedOccupied) {
+                        existingBookings.push({ origin: data.origin, destination: data.destination });
+                    }
+
+                    const shapleyBreakdown = calculateCorridorShapleyBreakdown(
+                        route,
+                        searchOrigin,
+                        searchDestination,
+                        data.vehicleType || 'Sedan',
+                        existingBookings,
+                        Number(data.price) || undefined
+                    );
+
+                    const effectivePrice =
+                        shapleyBreakdown && shapleyBreakdown.overlappingPassengers > 0
+                            ? shapleyBreakdown.shapleySharedPriceTL
+                            : basePrice;
 
                     results.push({
                         id: docSnap.id,
                         ...data,
+                        route,
                         fullOrigin: data.origin,
                         fullDestination: data.destination,
                         passengerOrigin: searchOrigin,
                         passengerDestination: searchDestination,
                         isSegment,
                         availableSeats,
-                        // Ara durak binişlerinde ücreti ara mesafeye göre hesapla; tam güzergâhta sürücü fiyatını koru
-                        price: isSegment && suggestedPrice > 0 ? suggestedPrice : data.price
+                        totalSeats,
+                        soloPrice: shapleyBreakdown ? shapleyBreakdown.soloPriceTL : basePrice,
+                        shapleyBreakdown,
+                        price: effectivePrice,
                     });
                 }
             });
@@ -351,17 +409,179 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         );
     };
 
+    // Harita üzerindeki gerçek + (açıksa) demo sürücü havuzu
+    const baseCoord: GeoPoint = useMemo(
+        () =>
+            passengerLocation
+                ? {
+                      latitude: passengerLocation.coords.latitude,
+                      longitude: passengerLocation.coords.longitude,
+                  }
+                : { latitude: 41.0082, longitude: 28.9784 },
+        [passengerLocation]
+    );
+
+    const displayedMapDrivers = useMemo(() => {
+        if (!demoFleetEnabled) return activeDrivers;
+        const demoDrivers = [
+            {
+                driverId: 'demo-drv-1',
+                fullName: 'Kemal A. (Demo)',
+                vehicleType: 'Sedan',
+                rating: 4.9,
+                latitude: baseCoord.latitude + 0.009,
+                longitude: baseCoord.longitude + 0.008,
+                isDemo: true,
+            },
+            {
+                driverId: 'demo-drv-2',
+                fullName: 'Ayşe T. (Demo)',
+                vehicleType: 'SUV',
+                rating: 4.8,
+                latitude: baseCoord.latitude - 0.013,
+                longitude: baseCoord.longitude + 0.006,
+                isDemo: true,
+            },
+            {
+                driverId: 'demo-drv-3',
+                fullName: 'Murat K. (Demo)',
+                vehicleType: 'Minivan',
+                rating: 5.0,
+                latitude: baseCoord.latitude + 0.005,
+                longitude: baseCoord.longitude - 0.011,
+                isDemo: true,
+            },
+            {
+                driverId: 'demo-drv-4',
+                fullName: 'Ece S. (Demo)',
+                vehicleType: 'Sedan',
+                rating: 4.7,
+                latitude: baseCoord.latitude + 0.021,
+                longitude: baseCoord.longitude + 0.019,
+                isDemo: true,
+            },
+        ];
+        return [...activeDrivers, ...demoDrivers];
+    }, [activeDrivers, demoFleetEnabled, baseCoord]);
+
+    const resolvedDestinationCoord: GeoPoint = useMemo(() => {
+        if (mapDestinationCoord) return mapDestinationCoord;
+        return {
+            latitude: baseCoord.latitude + 0.026,
+            longitude: baseCoord.longitude + 0.022,
+        };
+    }, [mapDestinationCoord, baseCoord]);
+
+    const dynamicInstantQuote = useMemo(() => {
+        const vType = selectedMapDriver?.vehicleType || 'Sedan';
+        return calculateUrbanRideFareTL(baseCoord, resolvedDestinationCoord, vType);
+    }, [baseCoord, resolvedDestinationCoord, selectedMapDriver]);
+
+    const handleSmartHungarianMatch = () => {
+        if (displayedMapDrivers.length === 0) {
+            Alert.alert(
+                'Aktif Sürücü Yok',
+                'Şu anda çevrimiçi sürücü bulunmuyor. Harita üstündeki "🧪 Demo Filosu" butonunu açarak Macar Algoritması eşleştirmesini canlı test edebilirsiniz.'
+            );
+            return;
+        }
+
+        const targetDropoff = resolvedDestinationCoord;
+        if (!mapDestination) {
+            setMapDestination('Teknokent / Kampüs Hedefi');
+            setMapDestinationCoord(targetDropoff);
+        }
+
+        const candidates: CandidateDriver[] = displayedMapDrivers.map((d) => ({
+            driverId: d.driverId,
+            fullName: d.fullName,
+            vehicleType: d.vehicleType || 'Sedan',
+            rating: Number(d.rating || 5.0),
+            location: { latitude: d.latitude, longitude: d.longitude },
+            availableSeats: 4,
+        }));
+
+        // Eşzamanlı bekleyen taleplerle birlikte Kuhn-Munkres global atama koştur
+        const multiRequests: MatchingPassengerRequest[] = [
+            {
+                requestId: 'my-req',
+                passengerName: userData?.fullName || 'Ben',
+                pickup: baseCoord,
+                dropoff: targetDropoff,
+            },
+            ...(candidates.length >= 3
+                ? [
+                      {
+                          requestId: 'competing-1',
+                          passengerName: 'Eşzamanlı Talep #2',
+                          pickup: {
+                              latitude: baseCoord.latitude + 0.007,
+                              longitude: baseCoord.longitude + 0.007,
+                          },
+                          dropoff: {
+                              latitude: baseCoord.latitude + 0.032,
+                              longitude: baseCoord.longitude + 0.028,
+                          },
+                      },
+                      {
+                          requestId: 'competing-2',
+                          passengerName: 'Eşzamanlı Talep #3',
+                          pickup: {
+                              latitude: baseCoord.latitude - 0.01,
+                              longitude: baseCoord.longitude + 0.004,
+                          },
+                          dropoff: {
+                              latitude: baseCoord.latitude - 0.025,
+                              longitude: baseCoord.longitude - 0.018,
+                          },
+                      },
+                  ]
+                : []),
+        ];
+
+        const report = solveOptimalDriverMatching(candidates, multiRequests);
+        const myAssignment =
+            report.assignments.find((a) => a.requestId === 'my-req') ||
+            rankDriversForSinglePassenger(baseCoord, targetDropoff, candidates)[0];
+
+        if (!myAssignment) {
+            Alert.alert('Eşleşme Bulunamadı', 'Sapma kısıtlarına uygun sürücü bulunamadı.');
+            return;
+        }
+
+        const matchedDriverObj = displayedMapDrivers.find(
+            (d) => d.driverId === myAssignment.driverId
+        );
+        if (matchedDriverObj) {
+            setSelectedMapDriver(matchedDriverObj);
+            const gainNote =
+                report.costReductionPercent > 0
+                    ? ` • Greedy'ye göre -%${report.costReductionPercent} sistem maliyeti`
+                    : '';
+            setMatchingSummary(
+                `⚡ Kuhn-Munkres O(N³): ${myAssignment.driverName} seçildi (${myAssignment.pickupDistanceKm} km erişim, ~${myAssignment.estimatedPickupMinutes} dk${gainNote})`
+            );
+        }
+    };
+
     const handleRequestInstantRide = async () => {
         const user = auth.currentUser;
         if (!user || !selectedMapDriver || !mapDestination) {
             Alert.alert('Eksik Bilgi', 'Lütfen haritadan bir sürücü ve hedef adres seçin.');
             return;
         }
+
+        if (selectedMapDriver.isDemo) {
+            Alert.alert(
+                'Simülasyon Eşleşmesi Doğrulandı ⚡',
+                `${selectedMapDriver.fullName} ile ${dynamicInstantQuote.distanceKm} km mesafeli sürüş için dinamik ücret ₺${dynamicInstantQuote.fareTL} olarak hesaplandı. (Gerçek çağrı göndermek için gerçek çevrimiçi sürücü seçin.)`
+            );
+            return;
+        }
+
         setLoading(true);
         try {
-            // Sürücünün nerede olduğunu ve yolcunun nerede olduğunu loglayabilir veya mesafe ölçebiliriz.
-            // Örnek basit fiyat hesaplaması (şu an sabit / tahmini)
-            const price = 250;
+            const { distanceKm, fareTL } = dynamicInstantQuote;
 
             await addDoc(collection(db, 'InstantRides'), {
                 passengerId: user.uid,
@@ -369,18 +589,24 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 driverId: selectedMapDriver.driverId,
                 origin: 'Mevcut Konum',
                 destination: mapDestination,
-                price: price.toString(),
+                distanceKm,
+                price: fareTL.toString(),
                 vehicleType: selectedMapDriver.vehicleType,
+                matchingAlgorithm: matchingSummary ? 'Hungarian-KuhnMunkres' : 'Manual',
                 status: 'pending',
-                passengerLat: passengerLocation ? passengerLocation.coords.latitude : null,
-                passengerLng: passengerLocation ? passengerLocation.coords.longitude : null,
+                passengerLat: passengerLocation ? passengerLocation.coords.latitude : baseCoord.latitude,
+                passengerLng: passengerLocation ? passengerLocation.coords.longitude : baseCoord.longitude,
+                destinationLat: resolvedDestinationCoord.latitude,
+                destinationLng: resolvedDestinationCoord.longitude,
                 createdAt: new Date().toISOString(),
                 updatedAt: new Date().toISOString()
             });
 
-            Alert.alert("Başarılı", "Sürücüye anlık sürüş isteği gönderildi. Onay bekleniyor...");
+            Alert.alert("Başarılı", `Sürücüye ${distanceKm} km (₺${fareTL}) anlık sürüş isteği gönderildi.`);
             setSelectedMapDriver(null);
             setMapDestination('');
+            setMapDestinationCoord(null);
+            setMatchingSummary(null);
 
         } catch (error) {
             console.error("Anlık sürüş isteği hatası:", error);
@@ -591,6 +817,8 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     />
                 )}
 
+                <AStarComparisonCard origin={searchOrigin} destination={searchDestination} />
+
                 <TouchableOpacity style={styles.primaryButton} onPress={handleSearch} activeOpacity={0.8} disabled={loading}>
                     {loading ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.primaryButtonText}>Seferleri Bul 🚀</Text>}
                 </TouchableOpacity>
@@ -614,8 +842,32 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                                 📅 {trip.date} - 🕒 {trip.time} • 💺 {trip.availableSeats ?? 3} Boş
                             </Text>
                         </View>
-                        <Text style={styles.tripPrice}>₺ {trip.price}</Text>
+                        <View style={{ alignItems: 'flex-end' }}>
+                            {trip.shapleyBreakdown && trip.shapleyBreakdown.discountTL > 0 && (
+                                <Text style={{ color: '#888888', fontSize: 13, textDecorationLine: 'line-through' }}>
+                                    ₺ {trip.soloPrice}
+                                </Text>
+                            )}
+                            <Text style={styles.tripPrice}>₺ {trip.price}</Text>
+                        </View>
                     </View>
+
+                    {trip.shapleyBreakdown && trip.shapleyBreakdown.discountTL > 0 ? (
+                        <View style={{ backgroundColor: 'rgba(76, 175, 80, 0.14)', borderRadius: 10, padding: 10, marginBottom: 12, borderWidth: 1, borderColor: 'rgba(76, 175, 80, 0.35)' }}>
+                            <Text style={{ color: '#4CAF50', fontSize: 12, fontWeight: 'bold' }}>
+                                ⚖️ Shapley Paylaşımlı Yolculuk İndirimi: -%{trip.shapleyBreakdown.discountPercent} (-₺{trip.shapleyBreakdown.discountTL})
+                            </Text>
+                            <Text style={{ color: '#B0BEC5', fontSize: 11, marginTop: 2 }}>
+                                Bu koridoru paylaşan {trip.shapleyBreakdown.overlappingPassengers} ortak yolcu ile marjinal yakıt maliyeti bölüştürüldü.
+                            </Text>
+                        </View>
+                    ) : (
+                        <View style={{ backgroundColor: 'rgba(255, 152, 0, 0.08)', borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10, marginBottom: 12 }}>
+                            <Text style={{ color: '#FFB74D', fontSize: 11 }}>
+                                ⚖️ Shapley Fiyatlandırma Aktif: Ortak yolcu katıldıkça koridor maliyeti otomatik düşer.
+                            </Text>
+                        </View>
+                    )}
 
                     <TouchableOpacity
                         style={styles.driverInfoContainer}
@@ -708,33 +960,135 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
 
     const renderHarita = () => (
         <View style={{ flex: 1 }}>
-            {passengerLocation ? (
+            {/* Üst Akıllı Eşleştirme (Hungarian / Min-Cost) Araç Çubuğu */}
+            {!currentInstantRide && (
+                <View style={styles.smartMatchTopBar}>
+                    <TouchableOpacity
+                        style={styles.smartMatchBtn}
+                        onPress={handleSmartHungarianMatch}
+                        activeOpacity={0.85}
+                    >
+                        <Text style={styles.smartMatchBtnText}>⚡ Akıllı Eşleştir (Macar Alg.)</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                        style={[
+                            styles.demoFleetBtn,
+                            demoFleetEnabled && styles.demoFleetBtnActive,
+                        ]}
+                        onPress={() => {
+                            setDemoFleetEnabled(!demoFleetEnabled);
+                            setSelectedMapDriver(null);
+                            setMatchingSummary(null);
+                        }}
+                        activeOpacity={0.85}
+                    >
+                        <Text
+                            style={[
+                                styles.demoFleetBtnText,
+                                demoFleetEnabled && { color: '#4CAF50' },
+                            ]}
+                        >
+                            {demoFleetEnabled ? '✓ Demo Filo (4)' : '🧪 Demo Filo'}
+                        </Text>
+                    </TouchableOpacity>
+                </View>
+            )}
+
+            {passengerLocation || demoFleetEnabled ? (
                 <MapView
                     style={{ flex: 1 }}
                     initialRegion={{
-                        latitude: passengerLocation.coords.latitude,
-                        longitude: passengerLocation.coords.longitude,
-                        latitudeDelta: 0.05,
-                        longitudeDelta: 0.05,
+                        latitude: baseCoord.latitude,
+                        longitude: baseCoord.longitude,
+                        latitudeDelta: 0.06,
+                        longitudeDelta: 0.06,
                     }}
                     showsUserLocation={true}
+                    onPress={(e) => {
+                        if (currentInstantRide) return;
+                        const coord = e.nativeEvent.coordinate;
+                        setMapDestinationCoord(coord);
+                        if (!mapDestination) {
+                            setMapDestination('Haritada Seçilen Nokta');
+                        }
+                    }}
                 >
-                    {activeDrivers.map((driver) => (
-                        <Marker
-                            key={driver.driverId}
-                            coordinate={{ latitude: driver.latitude, longitude: driver.longitude }}
-                            title={driver.fullName}
-                            description={`${driver.vehicleType} - ⭐ ${driver.rating}`}
-                            onPress={() => setSelectedMapDriver(driver)}
-                        >
-                            <Text style={{ fontSize: 30 }}>🚗</Text>
+                    {/* Demo modunda konum izni yoksa merkez yolcu pini göster */}
+                    {!passengerLocation && (
+                        <Marker coordinate={baseCoord} title="Sizin Konumunuz">
+                            <Text style={{ fontSize: 28 }}>🚶</Text>
                         </Marker>
-                    ))}
+                    )}
+
+                    {/* Seçilen Hedef Noktası ve Yolcu -> Hedef Polyline */}
+                    {mapDestinationCoord && (
+                        <>
+                            <Polyline
+                                coordinates={[baseCoord, mapDestinationCoord]}
+                                strokeColor="#FF9800"
+                                strokeWidth={3.5}
+                                lineDashPattern={[8, 5]}
+                            />
+                            <Marker
+                                coordinate={mapDestinationCoord}
+                                title={mapDestination || 'Seçilen Hedef'}
+                                description={`Tahmini Mesafe: ${dynamicInstantQuote.distanceKm} km`}
+                            >
+                                <Text style={{ fontSize: 28 }}>🏁</Text>
+                            </Marker>
+                        </>
+                    )}
+
+                    {/* Eşleşen Sürücü -> Yolcu Erişim Polyline */}
+                    {selectedMapDriver && (
+                        <Polyline
+                            coordinates={[
+                                {
+                                    latitude: selectedMapDriver.latitude,
+                                    longitude: selectedMapDriver.longitude,
+                                },
+                                baseCoord,
+                            ]}
+                            strokeColor="#00E676"
+                            strokeWidth={4}
+                        />
+                    )}
+
+                    {displayedMapDrivers.map((driver) => {
+                        const isSelected = selectedMapDriver?.driverId === driver.driverId;
+                        return (
+                            <Marker
+                                key={driver.driverId}
+                                coordinate={{
+                                    latitude: driver.latitude,
+                                    longitude: driver.longitude,
+                                }}
+                                title={driver.fullName}
+                                description={`${driver.vehicleType} - ⭐ ${driver.rating}`}
+                                onPress={() => {
+                                    setSelectedMapDriver(driver);
+                                    setMatchingSummary(null);
+                                }}
+                            >
+                                <View
+                                    style={[
+                                        styles.driverMapPin,
+                                        isSelected && styles.driverMapPinSelected,
+                                    ]}
+                                >
+                                    <Text style={{ fontSize: 22 }}>🚗</Text>
+                                </View>
+                            </Marker>
+                        );
+                    })}
                 </MapView>
             ) : (
-                <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
+                <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
                     <ActivityIndicator size="large" color="#FF9800" />
                     <Text style={{ color: '#FFF', marginTop: 10 }}>Konum Bekleniyor...</Text>
+                    <Text style={{ color: '#AAAAAA', fontSize: 12, textAlign: 'center', marginTop: 6 }}>
+                        GPS kapalıysa üstteki "🧪 Demo Filo" butonuyla harita ve Macar algoritmasını hemen test edebilirsiniz.
+                    </Text>
                 </View>
             )}
 
@@ -773,13 +1127,64 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             {/* Sürücü Seçildiğinde Çıkan Seçenek Kutusu */}
             {selectedMapDriver && !currentInstantRide && (
                 <View style={styles.mapActionOverlay}>
-                    <Text style={{ color: '#FFF', fontSize: 18, fontWeight: 'bold' }}>Sürücü: {selectedMapDriver.fullName}</Text>
-                    <Text style={{ color: '#AAAAAA', marginBottom: 15 }}>{selectedMapDriver.vehicleType} | {selectedMapDriver.rating}⭐</Text>
+                    {matchingSummary && (
+                        <View style={styles.matchingBanner}>
+                            <Text style={styles.matchingBannerText}>{matchingSummary}</Text>
+                        </View>
+                    )}
+
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                        <View style={{ flex: 1 }}>
+                            <Text style={{ color: '#FFF', fontSize: 17, fontWeight: 'bold' }}>
+                                Sürücü: {selectedMapDriver.fullName}
+                            </Text>
+                            <Text style={{ color: '#AAAAAA', fontSize: 13 }}>
+                                {selectedMapDriver.vehicleType} | {selectedMapDriver.rating}⭐ • ~{dynamicInstantQuote.distanceKm} km ({dynamicInstantQuote.estimatedMinutes} dk)
+                            </Text>
+                        </View>
+                        <Text style={{ color: '#00E676', fontSize: 22, fontWeight: 'bold' }}>
+                            ₺{dynamicInstantQuote.fareTL}
+                        </Text>
+                    </View>
+
+                    {/* Hızlı Hedef Seçim Çipleri (veya Haritaya Dokunarak Seçim) */}
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
+                        {[
+                            { label: 'Merkez Meydan', dLat: 0.016, dLng: 0.014 },
+                            { label: 'Üniversite Kampüsü', dLat: 0.031, dLng: -0.022 },
+                            { label: 'Teknokent', dLat: -0.024, dLng: 0.028 },
+                            { label: 'Otogar / Gar', dLat: 0.045, dLng: 0.035 },
+                        ].map((preset) => (
+                            <TouchableOpacity
+                                key={preset.label}
+                                style={[
+                                    styles.quickDestChip,
+                                    mapDestination === preset.label && styles.quickDestChipActive,
+                                ]}
+                                onPress={() => {
+                                    setMapDestination(preset.label);
+                                    setMapDestinationCoord({
+                                        latitude: baseCoord.latitude + preset.dLat,
+                                        longitude: baseCoord.longitude + preset.dLng,
+                                    });
+                                }}
+                            >
+                                <Text
+                                    style={[
+                                        styles.quickDestChipText,
+                                        mapDestination === preset.label && { color: '#FF9800' },
+                                    ]}
+                                >
+                                    📍 {preset.label}
+                                </Text>
+                            </TouchableOpacity>
+                        ))}
+                    </ScrollView>
 
                     <View style={styles.inputContainer}>
-                        <Text style={styles.inputLabel}>Nereye Gidiyorsunuz?</Text>
+                        <Text style={styles.inputLabel}>Hedef Adres (veya haritaya dokunun)</Text>
                         <TextInput
-                            style={styles.input}
+                            style={[styles.input, { marginBottom: 4 }]}
                             value={mapDestination}
                             onChangeText={setMapDestination}
                             placeholder="Örn: Kadıköy Meydan"
@@ -790,7 +1195,10 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     <View style={{ flexDirection: 'row', gap: 10 }}>
                         <TouchableOpacity
                             style={[styles.secondaryButton, { flex: 1 }]}
-                            onPress={() => setSelectedMapDriver(null)}
+                            onPress={() => {
+                                setSelectedMapDriver(null);
+                                setMatchingSummary(null);
+                            }}
                         >
                             <Text style={styles.secondaryButtonText}>İptal</Text>
                         </TouchableOpacity>
@@ -799,7 +1207,9 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                             onPress={handleRequestInstantRide}
                             disabled={loading || !mapDestination}
                         >
-                            <Text style={styles.primaryButtonText}>{loading ? '...' : 'Çağır'}</Text>
+                            <Text style={styles.primaryButtonText}>
+                                {loading ? '...' : `Çağır (₺${dynamicInstantQuote.fareTL})`}
+                            </Text>
                         </TouchableOpacity>
                     </View>
                 </View>
@@ -1631,5 +2041,95 @@ const styles = StyleSheet.create({
         fontSize: 14,
         marginBottom: 8,
         fontWeight: '500',
-    }
+    },
+    smartMatchTopBar: {
+        position: 'absolute',
+        top: 14,
+        left: 14,
+        right: 14,
+        zIndex: 10,
+        flexDirection: 'row',
+        gap: 8,
+    },
+    smartMatchBtn: {
+        flex: 1,
+        backgroundColor: '#FF9800',
+        paddingVertical: 11,
+        paddingHorizontal: 12,
+        borderRadius: 12,
+        alignItems: 'center',
+        elevation: 6,
+        shadowColor: '#000',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.35,
+        shadowRadius: 4,
+    },
+    smartMatchBtnText: {
+        color: '#FFFFFF',
+        fontWeight: 'bold',
+        fontSize: 13,
+    },
+    demoFleetBtn: {
+        backgroundColor: 'rgba(30, 30, 30, 0.94)',
+        paddingVertical: 11,
+        paddingHorizontal: 12,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: '#555555',
+        alignItems: 'center',
+        justifyContent: 'center',
+        elevation: 6,
+    },
+    demoFleetBtnActive: {
+        borderColor: '#4CAF50',
+        backgroundColor: 'rgba(22, 38, 25, 0.95)',
+    },
+    demoFleetBtnText: {
+        color: '#CCCCCC',
+        fontSize: 12,
+        fontWeight: 'bold',
+    },
+    driverMapPin: {
+        backgroundColor: 'rgba(30, 30, 30, 0.85)',
+        padding: 5,
+        borderRadius: 18,
+        borderWidth: 1.5,
+        borderColor: '#FF9800',
+    },
+    driverMapPinSelected: {
+        borderColor: '#00E676',
+        borderWidth: 2.5,
+        backgroundColor: 'rgba(0, 230, 118, 0.2)',
+    },
+    matchingBanner: {
+        backgroundColor: 'rgba(0, 230, 118, 0.14)',
+        borderWidth: 1,
+        borderColor: 'rgba(0, 230, 118, 0.4)',
+        borderRadius: 10,
+        padding: 8,
+        marginBottom: 10,
+    },
+    matchingBannerText: {
+        color: '#00E676',
+        fontSize: 11,
+        fontWeight: 'bold',
+    },
+    quickDestChip: {
+        backgroundColor: '#2A2A2A',
+        borderRadius: 16,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        marginRight: 8,
+        borderWidth: 1,
+        borderColor: '#3D3D3D',
+    },
+    quickDestChipActive: {
+        borderColor: '#FF9800',
+        backgroundColor: 'rgba(255, 152, 0, 0.15)',
+    },
+    quickDestChipText: {
+        color: '#CCCCCC',
+        fontSize: 12,
+        fontWeight: '600',
+    },
 });

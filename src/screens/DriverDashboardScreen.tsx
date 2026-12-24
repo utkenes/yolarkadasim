@@ -18,12 +18,14 @@ import {
     TouchableOpacity,
     View,
 } from 'react-native';
-import MapView, { Marker } from 'react-native-maps';
+import MapView, { Marker, Polyline } from 'react-native-maps';
+import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
+import TspBenchmarkLab from '../components/algorithms/TspBenchmarkLab';
 import { auth, db } from '../config/firebase';
 import { calculateSuggestedPrice } from '../utils/pricing';
 import { calculateRoute, CITY_NAMES } from '../utils/routing';
 
-type TabType = 'YeniSefer' | 'Seferlerim' | 'Harita' | 'Talepler' | 'Kazanc' | 'Profil';
+type TabType = 'YeniSefer' | 'Seferlerim' | 'TSPLab' | 'Harita' | 'Talepler' | 'Kazanc' | 'Profil';
 
 const SwipeToggle = ({ isOnline, onToggle, loading }: { isOnline: boolean, onToggle: () => void, loading: boolean }) => {
     const slideWidth = 140;
@@ -712,20 +714,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         onChangeText={setPrice}
                     />
 
-                    {origin !== '' && destination !== '' && origin !== destination && (() => {
-                        const preview = calculateRoute(origin, destination);
-                        if (preview.distance <= 0) return null;
-                        return (
-                            <View style={{ backgroundColor: 'rgba(255, 152, 0, 0.12)', borderRadius: 10, padding: 12, marginBottom: 16, borderWidth: 1, borderColor: 'rgba(255, 152, 0, 0.4)' }}>
-                                <Text style={{ color: '#FF9800', fontWeight: 'bold', fontSize: 13, marginBottom: 4 }}>
-                                    🛣️ Hesaplanan En Kısa Rota ({preview.distance} km)
-                                </Text>
-                                <Text style={{ color: '#FFFFFF', fontSize: 14 }}>
-                                    {preview.path.join(' ➔ ')}
-                                </Text>
-                            </View>
-                        );
-                    })()}
+                    <AStarComparisonCard origin={origin} destination={destination} />
 
                     <Text style={styles.label}>Araç Tipi</Text>
                     <View style={styles.vehicleButtons}>
@@ -968,15 +957,64 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         }}
                         showsUserLocation={true}
                     >
-                        {/* Yolcunun konumu (Eğer bir aktif/bekleyen talep varsa) */}
+                        {/* Sürücü -> Yolcu canlı erişim Polyline çizgisi */}
                         {activeRide && activeRide.passengerLat && activeRide.passengerLng && (
-                            <Marker
-                                coordinate={{ latitude: activeRide.passengerLat, longitude: activeRide.passengerLng }}
-                                title={activeRide.passengerName}
-                                description="Yolcu Konumu"
-                            >
-                                <Text style={{ fontSize: 30 }}>🚶</Text>
-                            </Marker>
+                            <>
+                                <Polyline
+                                    coordinates={[
+                                        {
+                                            latitude: currentLocation.coords.latitude,
+                                            longitude: currentLocation.coords.longitude,
+                                        },
+                                        {
+                                            latitude: activeRide.passengerLat,
+                                            longitude: activeRide.passengerLng,
+                                        },
+                                    ]}
+                                    strokeColor="#00E676"
+                                    strokeWidth={4}
+                                />
+                                {typeof activeRide.destinationLat === 'number' &&
+                                    typeof activeRide.destinationLng === 'number' && (
+                                        <>
+                                            <Polyline
+                                                coordinates={[
+                                                    {
+                                                        latitude: activeRide.passengerLat,
+                                                        longitude: activeRide.passengerLng,
+                                                    },
+                                                    {
+                                                        latitude: activeRide.destinationLat,
+                                                        longitude: activeRide.destinationLng,
+                                                    },
+                                                ]}
+                                                strokeColor="#FF9800"
+                                                strokeWidth={3}
+                                                lineDashPattern={[8, 5]}
+                                            />
+                                            <Marker
+                                                coordinate={{
+                                                    latitude: activeRide.destinationLat,
+                                                    longitude: activeRide.destinationLng,
+                                                }}
+                                                title={activeRide.destination}
+                                                description="Varış Hedefi"
+                                            >
+                                                <Text style={{ fontSize: 26 }}>🏁</Text>
+                                            </Marker>
+                                        </>
+                                    )}
+                                <Marker
+                                    coordinate={{
+                                        latitude: activeRide.passengerLat,
+                                        longitude: activeRide.passengerLng,
+                                    }}
+                                    title={activeRide.passengerName}
+                                    description="Yolcu Biniş Konumu"
+                                >
+                                    <Text style={{ fontSize: 30 }}>🚶</Text>
+                                </Marker>
+                            </>
                         )}
                     </MapView>
                 ) : (
@@ -1229,6 +1267,20 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             <View style={styles.contentArea}>
                 {activeTab === 'YeniSefer' && renderYeniSefer()}
                 {activeTab === 'Seferlerim' && renderSeferlerim()}
+                {activeTab === 'TSPLab' && (
+                    <TspBenchmarkLab
+                        driverLocation={
+                            currentLocation
+                                ? {
+                                      latitude: currentLocation.coords.latitude,
+                                      longitude: currentLocation.coords.longitude,
+                                  }
+                                : null
+                        }
+                        vehicleType={vehicle}
+                        liveInstantRides={activeInstantRides}
+                    />
+                )}
                 {activeTab === 'Talepler' && renderTalepler()}
                 {activeTab === 'Harita' && renderHarita()}
                 {activeTab === 'Kazanc' && renderKazanc()}
@@ -1300,6 +1352,14 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                 >
                     <Text style={[styles.navIcon, activeTab === 'Seferlerim' && styles.activeNavIcon]}>📋</Text>
                     <Text style={[styles.navText, activeTab === 'Seferlerim' && styles.activeNavText]}>Seferler</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                    style={styles.navItem}
+                    onPress={() => setActiveTab('TSPLab')}
+                >
+                    <Text style={[styles.navIcon, activeTab === 'TSPLab' && styles.activeNavIcon]}>⚡</Text>
+                    <Text style={[styles.navText, activeTab === 'TSPLab' && styles.activeNavText]}>TSP Lab</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
