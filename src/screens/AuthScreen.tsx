@@ -80,7 +80,7 @@ export default function AuthScreen({ onLogin }: { onLogin?: (role: 'Yolcu' | 'SÃ
           role,
           fullName: cleanFullName,
           phone: cleanPhone,
-          walletBalance: 0,
+          walletBalance: role === 'Yolcu' ? 1000 : 0,
           rating: 5.0,
           reviewCount: 0,
           createdAt: new Date().toISOString()

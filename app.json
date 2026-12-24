@@ -1,17 +1,26 @@
 {
   "expo": {
-    "name": "yolarkadasim",
+    "name": "Yol Arkadaşım",
     "slug": "yolarkadasim",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "yolarkadasim",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.utkenes.yolarkadasim",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Yol Arkadaşım, harita üzerinde yakınınızdaki sürücüleri ve yolcuları eşleştirmek için konum bilginize ihtiyaç duyar."
+      }
     },
     "android": {
+      "package": "com.utkenes.yolarkadasim",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -27,6 +36,12 @@
     },
     "plugins": [
       "expo-router",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Yol Arkadaşım anlık sürüş eşleştirmesi ve canlı harita takibi için konum izni gerektirir."
+        }
+      ],
       [
         "expo-splash-screen",
         {

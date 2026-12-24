@@ -64,6 +64,12 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [myReservations, setMyReservations] = useState<any[]>([]);
     const [tripStatuses, setTripStatuses] = useState<Record<string, string>>({});
 
+    // Canlı Cüzdan State'leri
+    const [walletTransactions, setWalletTransactions] = useState<any[]>([]);
+    const [showTopUpPanel, setShowTopUpPanel] = useState(false);
+    const [customTopUpAmount, setCustomTopUpAmount] = useState('500');
+    const [processingTopUp, setProcessingTopUp] = useState(false);
+
     // Değerlendirme Modal State'leri
     const [isRatingModalVisible, setIsRatingModalVisible] = useState(false);
     const [selectedReservationForRating, setSelectedReservationForRating] = useState<any>(null);
@@ -135,17 +141,29 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         const user = auth.currentUser;
         if (!user) return;
 
-        const fetchUserData = async () => {
-            const userDocSnap = await getDoc(doc(db, 'Users', user.uid));
+        // Kullanıcı profili ve cüzdan bakiyesini gerçek zamanlı dinle
+        const unsubscribeUser = onSnapshot(doc(db, 'Users', user.uid), (userDocSnap) => {
             if (userDocSnap.exists()) {
                 const data = userDocSnap.data();
                 setUserData(data);
-                setEditFullName(data.fullName || '');
-                setEditPhone(data.phone || '');
-                setEditUsername(data.username || '');
+                setEditFullName((prev) => (prev ? prev : data.fullName || ''));
+                setEditPhone((prev) => (prev ? prev : data.phone || ''));
+                setEditUsername((prev) => (prev ? prev : data.username || ''));
             }
-        };
-        fetchUserData();
+        });
+
+        // Cüzdan işlem geçmişini gerçek zamanlı dinle
+        const qWallet = query(
+            collection(db, 'WalletTransactions'),
+            where('userId', '==', user.uid)
+        );
+        const unsubscribeWallet = onSnapshot(qWallet, (snapshot) => {
+            const txList = snapshot.docs.map((d) => ({ id: d.id, ...d.data() })) as any[];
+            txList.sort(
+                (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+            );
+            setWalletTransactions(txList);
+        });
 
         // Aktif Sürücüleri Dinle
         const qDrivers = query(collection(db, 'ActiveDrivers'), where('isAvailable', '==', true));
@@ -172,6 +190,8 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         });
 
         return () => {
+            unsubscribeUser();
+            unsubscribeWallet();
             unsubscribeDrivers();
             unsubscribeRide();
         };
@@ -1217,37 +1237,161 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         </View>
     );
 
-    const renderCuzdan = () => (
-        <View style={styles.scrollContent}>
-            <Text style={styles.sectionTitle}>💳 Cüzdanım</Text>
+    const handleTopUpWallet = async (amountToAdd: number) => {
+        const user = auth.currentUser;
+        if (!user) return;
+        if (isNaN(amountToAdd) || amountToAdd <= 0 || amountToAdd > 50000) {
+            Alert.alert('Geçersiz Tutar', 'Lütfen 1 TL ile 50.000 TL arasında bir tutar girin.');
+            return;
+        }
 
-            <View style={styles.walletCard}>
-                <Text style={styles.walletLabel}>Mevcut Bakiye</Text>
-                <Text style={styles.walletBalance}>₺ 1,250.00</Text>
-                <TouchableOpacity style={styles.addMoneyButton} activeOpacity={0.8}>
-                    <Text style={styles.addMoneyText}>+ Bakiye Yükle</Text>
-                </TouchableOpacity>
-            </View>
+        setProcessingTopUp(true);
+        try {
+            const currentBalance = Number(userData?.walletBalance ?? 0);
+            const newBalance = currentBalance + amountToAdd;
 
-            <Text style={styles.subTitle}>Son İşlemler</Text>
-            <View style={styles.card}>
-                <View style={styles.historyItem}>
-                    <View>
-                        <Text style={styles.historyTitle}>Bilet Alımı: Bursa ➔ İzmir</Text>
-                        <Text style={styles.historyDate}>22.11.2026</Text>
-                    </View>
-                    <Text style={styles.historyAmountNegative}>- ₺350</Text>
+            await updateDoc(doc(db, 'Users', user.uid), {
+                walletBalance: newBalance,
+            });
+
+            await addDoc(collection(db, 'WalletTransactions'), {
+                userId: user.uid,
+                type: 'credit',
+                title: 'Cüzdan Bakiye Yükleme (Kart)',
+                amount: amountToAdd,
+                createdAt: new Date().toISOString(),
+            });
+
+            setShowTopUpPanel(false);
+            Alert.alert('Başarılı', `₺${amountToAdd.toLocaleString('tr-TR')} bakiyenize eklendi.`);
+        } catch (err: any) {
+            console.error('Bakiye yükleme hatası:', err);
+            Alert.alert('Hata', 'Bakiye yüklenemedi: ' + err.message);
+        } finally {
+            setProcessingTopUp(false);
+        }
+    };
+
+    const renderCuzdan = () => {
+        const liveBalance = Number(userData?.walletBalance ?? 0);
+
+        // Eğer WalletTransactions boşsa onaylı rezervasyonlardan geçmiş özeti türet
+        const displayTransactions =
+            walletTransactions.length > 0
+                ? walletTransactions
+                : myReservations
+                      .filter((r) => r.status === 'Onaylandı')
+                      .map((r) => ({
+                          id: `res-${r.id}`,
+                          type: 'debit',
+                          title: `Bilet: ${r.tripInfo?.origin} ➔ ${r.tripInfo?.destination}`,
+                          amount: Number(r.tripInfo?.price || 0),
+                          createdAt: r.createdAt,
+                      }));
+
+        return (
+            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+                <Text style={styles.sectionTitle}>💳 Cüzdanım</Text>
+
+                <View style={styles.walletCard}>
+                    <Text style={styles.walletLabel}>Mevcut Firestore Bakiyesi</Text>
+                    <Text style={styles.walletBalance}>
+                        ₺ {liveBalance.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </Text>
+                    <TouchableOpacity
+                        style={styles.addMoneyButton}
+                        activeOpacity={0.8}
+                        onPress={() => setShowTopUpPanel(!showTopUpPanel)}
+                    >
+                        <Text style={styles.addMoneyText}>
+                            {showTopUpPanel ? '✕ Paneli Kapat' : '+ Bakiye Yükle'}
+                        </Text>
+                    </TouchableOpacity>
                 </View>
-                <View style={styles.historyItem}>
-                    <View>
-                        <Text style={styles.historyTitle}>Bakiye Yükleme (Kredi Kartı)</Text>
-                        <Text style={styles.historyDate}>20.11.2026</Text>
+
+                {showTopUpPanel && (
+                    <View style={styles.card}>
+                        <Text style={styles.subTitle}>Hızlı Bakiye Yükle</Text>
+                        <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
+                            {[250, 500, 1000].map((preset) => (
+                                <TouchableOpacity
+                                    key={`topup-${preset}`}
+                                    style={[
+                                        styles.secondaryButton,
+                                        { flex: 1, paddingVertical: 10 },
+                                        customTopUpAmount === String(preset) && {
+                                            backgroundColor: 'rgba(255, 152, 0, 0.25)',
+                                        },
+                                    ]}
+                                    onPress={() => setCustomTopUpAmount(String(preset))}
+                                >
+                                    <Text style={styles.secondaryButtonText}>+₺{preset}</Text>
+                                </TouchableOpacity>
+                            ))}
+                        </View>
+
+                        <Text style={styles.label}>Özel Tutar (TL)</Text>
+                        <TextInput
+                            style={styles.input}
+                            keyboardType="numeric"
+                            value={customTopUpAmount}
+                            onChangeText={setCustomTopUpAmount}
+                            placeholder="Örn: 500"
+                            placeholderTextColor="#AAAAAA"
+                        />
+
+                        <TouchableOpacity
+                            style={styles.primaryButton}
+                            onPress={() => handleTopUpWallet(Number(customTopUpAmount))}
+                            disabled={processingTopUp}
+                        >
+                            {processingTopUp ? (
+                                <ActivityIndicator color="#FFFFFF" />
+                            ) : (
+                                <Text style={styles.primaryButtonText}>
+                                    ₺{customTopUpAmount || '0'} Yüklemeyi Onayla
+                                </Text>
+                            )}
+                        </TouchableOpacity>
                     </View>
-                    <Text style={styles.historyAmountPositive}>+ ₺1000</Text>
+                )}
+
+                <Text style={styles.subTitle}>Son İşlemler ({displayTransactions.length})</Text>
+                <View style={styles.card}>
+                    {displayTransactions.length === 0 ? (
+                        <Text style={{ color: '#AAAAAA' }}>
+                            Henüz cüzdan hareketiniz bulunmuyor. Üstteki "+ Bakiye Yükle" butonuyla bakiye ekleyebilirsiniz.
+                        </Text>
+                    ) : (
+                        displayTransactions.map((tx) => {
+                            const isCredit = tx.type === 'credit';
+                            return (
+                                <View key={tx.id} style={styles.historyItem}>
+                                    <View style={{ flex: 1, marginRight: 10 }}>
+                                        <Text style={styles.historyTitle}>{tx.title}</Text>
+                                        <Text style={styles.historyDate}>
+                                            {tx.createdAt
+                                                ? new Date(tx.createdAt).toLocaleString('tr-TR')
+                                                : '-'}
+                                        </Text>
+                                    </View>
+                                    <Text
+                                        style={
+                                            isCredit
+                                                ? styles.historyAmountPositive
+                                                : styles.historyAmountNegative
+                                        }
+                                    >
+                                        {isCredit ? '+' : '-'} ₺{Number(tx.amount || 0).toLocaleString('tr-TR')}
+                                    </Text>
+                                </View>
+                            );
+                        })
+                    )}
                 </View>
-            </View>
-        </View>
-    );
+            </ScrollView>
+        );
+    };
 
     const renderProfil = () => (
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>

@@ -411,9 +411,69 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
         }
     };
 
+    const settleRidePaymentToLedger = async (
+        passengerId: string | undefined,
+        amountTL: number,
+        passengerTitle: string,
+        driverTitle: string
+    ) => {
+        if (!amountTL || isNaN(amountTL) || amountTL <= 0) return;
+        const driverUser = auth.currentUser;
+        const nowIso = new Date().toISOString();
+
+        try {
+            if (passengerId) {
+                const paxRef = doc(db, 'Users', passengerId);
+                const paxSnap = await getDoc(paxRef);
+                if (paxSnap.exists()) {
+                    const paxBalance = Number(paxSnap.data().walletBalance ?? 0);
+                    const paidFromWallet = paxBalance >= amountTL;
+                    if (paidFromWallet) {
+                        await updateDoc(paxRef, {
+                            walletBalance: paxBalance - amountTL,
+                        });
+                    }
+                    await addDoc(collection(db, 'WalletTransactions'), {
+                        userId: passengerId,
+                        type: 'debit',
+                        title: paidFromWallet
+                            ? passengerTitle
+                            : `${passengerTitle} (Araçta Ödeme)`,
+                        amount: amountTL,
+                        createdAt: nowIso,
+                    });
+                }
+            }
+
+            if (driverUser) {
+                const drvRef = doc(db, 'Users', driverUser.uid);
+                const drvSnap = await getDoc(drvRef);
+                if (drvSnap.exists()) {
+                    const drvBalance = Number(drvSnap.data().walletBalance ?? 0);
+                    await updateDoc(drvRef, {
+                        walletBalance: drvBalance + amountTL,
+                    });
+                }
+                await addDoc(collection(db, 'WalletTransactions'), {
+                    userId: driverUser.uid,
+                    type: 'credit',
+                    title: driverTitle,
+                    amount: amountTL,
+                    createdAt: nowIso,
+                });
+            }
+        } catch (ledgerErr) {
+            console.error('Cüzdan mahsuplaşma uyarısı:', ledgerErr);
+        }
+    };
+
     const completeInstantRideById = async (rideId: string) => {
         try {
-            await updateDoc(doc(db, 'InstantRides', rideId), {
+            const rideRef = doc(db, 'InstantRides', rideId);
+            const rideSnap = await getDoc(rideRef);
+            const rideData = rideSnap.exists() ? rideSnap.data() : null;
+
+            await updateDoc(rideRef, {
                 status: 'completed',
                 updatedAt: new Date().toISOString()
             });
@@ -425,7 +485,18 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                     updatedAt: new Date().toISOString()
                 });
             }
-            Alert.alert("Başarılı", "Sürüş tamamlandı! Haritada tekrar müsait durumdasınız.");
+
+            if (rideData) {
+                const amount = parseFloat(rideData.price || '0');
+                await settleRidePaymentToLedger(
+                    rideData.passengerId,
+                    amount,
+                    `Anlık Sürüş: ${rideData.origin} ➔ ${rideData.destination}`,
+                    `Anlık Sürüş Geliri: ${rideData.destination}`
+                );
+            }
+
+            Alert.alert("Başarılı", "Sürüş tamamlandı ve kazancınıza işlendi!");
         } catch (error) {
             console.error("Yolculuk tamamlanırken hata:", error);
             Alert.alert("Hata", "Sürüş durumu güncellenemedi.");
@@ -567,7 +638,17 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             await updateDoc(tripRef, {
                 availableSeats: currentAvailable - 1
             });
-            Alert.alert('Bilgi', `Rezervasyon onaylandı. Kalan boş koltuk: ${currentAvailable - 1}`);
+
+            const ticketAmount = Number(req.tripInfo?.price || 0);
+            const routeTitle = `${req.tripInfo?.origin || tripData.origin} ➔ ${req.tripInfo?.destination || tripData.destination}`;
+            await settleRidePaymentToLedger(
+                req.passengerId,
+                ticketAmount,
+                `Bilet Ödemesi: ${routeTitle}`,
+                `Sefer Bilet Geliri: ${routeTitle}`
+            );
+
+            Alert.alert('Bilgi', `Rezervasyon onaylandı ve kazanca eklendi. Kalan boş koltuk: ${currentAvailable - 1}`);
         } catch (error: any) {
             Alert.alert('Hata', 'Onaylama işlemi başarısız: ' + error.message);
         }
@@ -1043,40 +1124,82 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
 
     const renderKazanc = () => {
         const approvedReservations = reservations.filter(r => r.status === 'Onaylandı');
-        const totalEarnings = approvedReservations.reduce((sum, req) => {
+        const completedInstantRides = activeInstantRides.filter(r => r.status === 'completed');
+
+        const intercityEarnings = approvedReservations.reduce((sum, req) => {
             const tempPrice = parseFloat(req.tripInfo?.price || '0');
             return sum + (isNaN(tempPrice) ? 0 : tempPrice);
         }, 0);
 
+        const instantEarnings = completedInstantRides.reduce((sum, ride) => {
+            const tempPrice = parseFloat(ride.price || '0');
+            return sum + (isNaN(tempPrice) ? 0 : tempPrice);
+        }, 0);
+
+        const totalEarnings = intercityEarnings + instantEarnings;
+
+        const combinedLedger = [
+            ...approvedReservations.map((req) => ({
+                id: `res-${req.id}`,
+                badge: 'Şehirler Arası',
+                title: `${req.tripInfo?.origin} ➔ ${req.tripInfo?.destination}`,
+                amount: parseFloat(req.tripInfo?.price || '0') || 0,
+                createdAt: req.createdAt || '',
+            })),
+            ...completedInstantRides.map((ride) => ({
+                id: `inst-${ride.id}`,
+                badge: 'Anlık Sürüş',
+                title: `${ride.origin || 'Konum'} ➔ ${ride.destination}`,
+                amount: parseFloat(ride.price || '0') || 0,
+                createdAt: ride.updatedAt || ride.createdAt || '',
+            })),
+        ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
         return (
-            <View style={styles.scrollContent}>
+            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
                 <Text style={styles.sectionTitle}>💰 Kazanç Raporu</Text>
 
+                <View style={[styles.earningCard, { backgroundColor: '#FF9800', marginBottom: 14, width: '100%' }]}>
+                    <Text style={styles.earningLabel}>Toplam Brüt Kazanç (Sefer + Anlık Sürüş)</Text>
+                    <Text style={[styles.earningValue, { fontSize: 30 }]}>
+                        ₺ {totalEarnings.toLocaleString('tr-TR')}
+                    </Text>
+                </View>
+
                 <View style={styles.earningsGrid}>
-                    <View style={[styles.earningCard, { backgroundColor: '#FF9800' }]}>
-                        <Text style={styles.earningLabel}>Toplam Kazanç</Text>
-                        <Text style={styles.earningValue}>₺ {totalEarnings.toLocaleString('tr-TR')}</Text>
+                    <View style={[styles.earningCard, { backgroundColor: '#263238' }]}>
+                        <Text style={styles.earningLabel}>Onaylı Sefer Bileti</Text>
+                        <Text style={styles.earningValue}>
+                            {approvedReservations.length} (₺{intercityEarnings.toLocaleString('tr-TR')})
+                        </Text>
                     </View>
-                    <View style={[styles.earningCard, { backgroundColor: '#333333' }]}>
-                        <Text style={styles.earningLabel}>Onaylı Bilet</Text>
-                        <Text style={styles.earningValue}>{approvedReservations.length}</Text>
+                    <View style={[styles.earningCard, { backgroundColor: '#1B2E20' }]}>
+                        <Text style={styles.earningLabel}>Anlık Sürüş</Text>
+                        <Text style={styles.earningValue}>
+                            {completedInstantRides.length} (₺{instantEarnings.toLocaleString('tr-TR')})
+                        </Text>
                     </View>
                 </View>
 
                 <View style={styles.card}>
-                    <Text style={styles.subTitle}>Onaylanan İşlemler</Text>
-                    {approvedReservations.length === 0 ? (
-                        <Text style={{ color: '#AAAAAA' }}>Henüz onaylanmış bir işleminiz yok.</Text>
+                    <Text style={styles.subTitle}>Tüm Kazanç Hareketleri ({combinedLedger.length})</Text>
+                    {combinedLedger.length === 0 ? (
+                        <Text style={{ color: '#AAAAAA' }}>Henüz onaylanmış bilet veya tamamlanmış anlık sürüşünüz yok.</Text>
                     ) : (
-                        approvedReservations.map(req => (
-                            <View key={req.id} style={styles.historyItem}>
-                                <Text style={styles.historyRoute}>{req.tripInfo?.origin} ➔ {req.tripInfo?.destination}</Text>
-                                <Text style={styles.historyAmount}>+ ₺{req.tripInfo?.price}</Text>
+                        combinedLedger.map((item) => (
+                            <View key={item.id} style={styles.historyItem}>
+                                <View style={{ flex: 1, marginRight: 10 }}>
+                                    <Text style={styles.historyRoute}>{item.title}</Text>
+                                    <Text style={{ color: '#9E9E9E', fontSize: 11, marginTop: 2 }}>
+                                        [{item.badge}] {item.createdAt ? new Date(item.createdAt).toLocaleDateString('tr-TR') : ''}
+                                    </Text>
+                                </View>
+                                <Text style={styles.historyAmount}>+ ₺{item.amount.toLocaleString('tr-TR')}</Text>
                             </View>
                         ))
                     )}
                 </View>
-            </View>
+            </ScrollView>
         );
     };
 

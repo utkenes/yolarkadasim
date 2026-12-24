@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Kullanıcı Profilleri
+    match /Users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.auth.uid == userId;
+      allow update: if isSignedIn() && (
+        request.auth.uid == userId ||
+        // Yorum veya ödeme sonrası puan/bakiye güncellemesi
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'reviewCount', 'walletBalance'])
+      );
+    }
+
+    // Şehirler Arası Seferler
+    match /Trips/{tripId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.driverId == request.auth.uid
+        && request.resource.data.price > 0
+        && request.resource.data.availableSeats >= 1;
+      allow update: if isSignedIn() && (
+        resource.data.driverId == request.auth.uid ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['availableSeats'])
+      );
+      allow delete: if isSignedIn() && resource.data.driverId == request.auth.uid;
+    }
+
+    // Rezervasyonlar
+    match /Reservations/{reservationId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.passengerId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+    }
+
+    // Sürücü Değerlendirmeleri (1-5 Yıldız)
+    match /Reviews/{reviewId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.passengerId == request.auth.uid
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5;
+    }
+
+    // Harita Üzerindeki Çevrimiçi Sürücüler
+    match /ActiveDrivers/{driverId} {
+      allow read: if isSignedIn();
+      allow create, delete: if isSignedIn() && request.auth.uid == driverId;
+      allow update: if isSignedIn() && (
+        request.auth.uid == driverId ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating'])
+      );
+    }
+
+    // Harita Tabanlı Anlık Sürüş Çağrıları
+    match /InstantRides/{rideId} {
+      allow read: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+      allow create: if isSignedIn() && request.resource.data.passengerId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+    }
+
+    // Cüzdan ve Bakiye Hareketleri
+    match /WalletTransactions/{txId} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn();
+    }
+  }
+}
