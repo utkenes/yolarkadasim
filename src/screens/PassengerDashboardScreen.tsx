@@ -17,7 +17,7 @@ import {
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { auth, db } from '../config/firebase';
 import { collection, query, where, getDocs, doc, addDoc, getDoc, updateDoc, onSnapshot } from 'firebase/firestore';
-import { calculateRoute } from '../utils/routing';
+import { calculateRoute, CITY_NAMES } from '../utils/routing';
 import { calculateSuggestedPrice } from '../utils/pricing';
 
 import * as Location from 'expo-location';
@@ -204,7 +204,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         }
     };
 
-    const cities = ["İstanbul", "Ankara", "İzmir", "Bursa", "Antalya", "Adana", "Konya", "Kocaeli"];
+    const cities = CITY_NAMES;
 
     const handleSearch = async () => {
         if (!searchOrigin || !searchDestination) {

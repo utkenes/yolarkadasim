@@ -21,7 +21,7 @@ import {
 import MapView, { Marker } from 'react-native-maps';
 import { auth, db } from '../config/firebase';
 import { calculateSuggestedPrice } from '../utils/pricing';
-import { calculateRoute } from '../utils/routing';
+import { calculateRoute, CITY_NAMES } from '../utils/routing';
 
 type TabType = 'YeniSefer' | 'Seferlerim' | 'Harita' | 'Talepler' | 'Kazanc' | 'Profil';
 
@@ -175,7 +175,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const [editUsername, setEditUsername] = useState('');
     const [updatingProfile, setUpdatingProfile] = useState(false);
 
-    const cities = ["İstanbul", "Ankara", "İzmir", "Bursa", "Antalya", "Adana", "Konya", "Kocaeli"];
+    const cities = CITY_NAMES;
     const hours = Array.from({ length: 24 }, (_, i) => i.toString().padStart(2, '0'));
     const minutes = Array.from({ length: 60 }, (_, i) => i.toString().padStart(2, '0'));
 
