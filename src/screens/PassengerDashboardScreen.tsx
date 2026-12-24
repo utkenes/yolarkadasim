@@ -36,6 +36,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [searchOrigin, setSearchOrigin] = useState('');
     const [searchDestination, setSearchDestination] = useState('');
     const [searchDate, setSearchDate] = useState(new Date());
+    const [filterByDate, setFilterByDate] = useState(true);
     const [showDatePicker, setShowDatePicker] = useState(false);
 
     const [loading, setLoading] = useState(false);
@@ -49,6 +50,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [updatingProfile, setUpdatingProfile] = useState(false);
 
     const [myReservations, setMyReservations] = useState<any[]>([]);
+    const [tripStatuses, setTripStatuses] = useState<Record<string, string>>({});
 
     // Değerlendirme Modal State'leri
     const [isRatingModalVisible, setIsRatingModalVisible] = useState(false);
@@ -75,34 +77,44 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         if (!user) return;
 
         const q = query(collection(db, 'Reservations'), where('passengerId', '==', user.uid));
-        const unsubscribe = onSnapshot(q, async (snapshot) => {
-            const resData: any[] = [];
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const resData: any[] = snapshot.docs.map((docSnap) => ({
+                id: docSnap.id,
+                ...docSnap.data(),
+            }));
 
-            // Rezervasyonları ve bağlı olduğu seferleri (Trips) eşzamanlı çekiyoruz
-            for (const docSnap of snapshot.docs) {
-                const resItem = { id: docSnap.id, ...docSnap.data() } as any;
-
-                // Sefer (Trip) dökümanından canlı durumu ve şoför bilgisini al
-                if (resItem.tripId) {
-                    try {
-                        const tripDoc = await getDoc(doc(db, 'Trips', resItem.tripId));
-                        if (tripDoc.exists()) {
-                            resItem.liveTripStatus = tripDoc.data().status; // Aktif, İptal Edildi, Tamamlandı vb.
-                        }
-                    } catch (err) {
-                        console.error("Trip detayı çekilemedi:", err);
-                    }
-                }
-                resData.push(resItem);
-            }
-
-            // İstediğimiz sıraya göre dizebiliriz (tarih vb.)
             resData.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
             setMyReservations(resData);
         });
 
         return () => unsubscribe();
     }, []);
+
+    // Rezervasyonlara bağlı seferlerin (Trips) durumunu gerçek zamanlı dinle
+    const trackedTripIdsKey = Array.from(
+        new Set(myReservations.map((r) => r.tripId).filter(Boolean))
+    )
+        .sort()
+        .join(',');
+
+    useEffect(() => {
+        if (!trackedTripIdsKey) return;
+        const tripIds = trackedTripIdsKey.split(',');
+        const unsubscribers = tripIds.map((tripId) =>
+            onSnapshot(doc(db, 'Trips', tripId), (tripSnap) => {
+                if (tripSnap.exists()) {
+                    const status = tripSnap.data().status;
+                    setTripStatuses((prev) =>
+                        prev[tripId] === status ? prev : { ...prev, [tripId]: status }
+                    );
+                }
+            })
+        );
+
+        return () => {
+            unsubscribers.forEach((unsub) => unsub());
+        };
+    }, [trackedTripIdsKey]);
 
     useEffect(() => {
         const user = auth.currentUser;
@@ -139,7 +151,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             // Aktif olanı alacağız (tamamlanmamış ve iptal edilmemiş)
             const activeRide = snapshot.docs
                 .map(d => ({ id: d.id, ...d.data() }))
-                .find((r: any) => r.status !== 'completed' && r.status !== 'rejected');
+                .find((r: any) => r.status !== 'completed' && r.status !== 'rejected' && r.status !== 'cancelled');
 
             setCurrentInstantRide(activeRide || null);
         });
@@ -200,6 +212,13 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             return;
         }
 
+        if (searchOrigin === searchDestination) {
+            Alert.alert('Geçersiz Güzergâh', 'Kalkış ve varış şehri aynı olamaz.');
+            return;
+        }
+
+        const formattedSearchDate = `${searchDate.getDate().toString().padStart(2, '0')}/${(searchDate.getMonth() + 1).toString().padStart(2, '0')}/${searchDate.getFullYear()}`;
+
         setLoading(true);
         try {
             // Sadece aktif seferleri çekiyoruz (rota array'i olan veya doğrudan rota belirten)
@@ -210,9 +229,13 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             const querySnapshot = await getDocs(q);
             const results: any[] = [];
 
-            querySnapshot.forEach((doc) => {
-                const data = doc.data();
+            querySnapshot.forEach((docSnap) => {
+                const data = docSnap.data();
                 const route: string[] = data.route || [];
+                const availableSeats = data.availableSeats ?? 3;
+
+                if (availableSeats <= 0) return;
+                if (filterByDate && data.date !== formattedSearchDate) return;
 
                 // 1. Önce doğrudan origin/destination eşleşiyor mu diye bakalım
                 const directMatch = data.origin === searchOrigin && data.destination === searchDestination;
@@ -224,21 +247,33 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 const routeMatch = originIndex !== -1 && destIndex !== -1 && originIndex < destIndex;
 
                 if (directMatch || routeMatch) {
+                    const isSegment = !directMatch;
                     const { distance } = calculateRoute(searchOrigin, searchDestination);
                     const suggestedPrice = calculateSuggestedPrice(distance, data.vehicleType || 'Sedan');
 
                     results.push({
-                        id: doc.id,
+                        id: docSnap.id,
                         ...data,
-                        // Ücreti hesaplanan ara mesafeye göre eziyoruz (yolcuya özel fiyat)
-                        price: suggestedPrice > 0 ? suggestedPrice : data.price
+                        fullOrigin: data.origin,
+                        fullDestination: data.destination,
+                        passengerOrigin: searchOrigin,
+                        passengerDestination: searchDestination,
+                        isSegment,
+                        availableSeats,
+                        // Ara durak binişlerinde ücreti ara mesafeye göre hesapla; tam güzergâhta sürücü fiyatını koru
+                        price: isSegment && suggestedPrice > 0 ? suggestedPrice : data.price
                     });
                 }
             });
 
             setSearchResults(results);
             if (results.length === 0) {
-                Alert.alert('Bilgi', 'Arama kriterlerinize uygun sefer bulunamadı.');
+                Alert.alert(
+                    'Bilgi',
+                    filterByDate
+                        ? `${formattedSearchDate} tarihinde uygun boş koltuklu sefer bulunamadı. İsterseniz "Tüm Tarihler" seçeneğiyle arayabilirsiniz.`
+                        : 'Arama kriterlerinize uygun boş koltuklu sefer bulunamadı.'
+                );
             }
         } catch (err: any) {
             console.error(err);
@@ -255,24 +290,49 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             return;
         }
 
+        const alreadyBooked = myReservations.some(
+            (r) => r.tripId === trip.id && (r.status === 'Bekliyor' || r.status === 'Onaylandı')
+        );
+        if (alreadyBooked) {
+            Alert.alert("Mükerrer Başvuru", "Bu sefere zaten aktif bir rezervasyon başvurunuz bulunuyor.");
+            return;
+        }
+
+        const bookingOrigin = trip.passengerOrigin || trip.origin;
+        const bookingDestination = trip.passengerDestination || trip.destination;
+
         Alert.alert(
             "Rezervasyon Onayı",
-            `${trip.origin} ➔ ${trip.destination} seferine rezervasyon yapmak istiyor musunuz?`,
+            `${bookingOrigin} ➔ ${bookingDestination} (₺${trip.price}) seferine rezervasyon yapmak istiyor musunuz?`,
             [
                 { text: "İptal", style: "cancel" },
                 {
                     text: "Evet, Yap", onPress: async () => {
                         try {
                             setLoading(true);
+                            const latestTripSnap = await getDoc(doc(db, 'Trips', trip.id));
+                            if (!latestTripSnap.exists() || latestTripSnap.data().status !== 'Aktif') {
+                                Alert.alert("Uyarı", "Bu sefer artık aktif değil.");
+                                return;
+                            }
+                            if ((latestTripSnap.data().availableSeats ?? 3) <= 0) {
+                                Alert.alert("Koltuk Dolu", "Bu seferde boş koltuk kalmadı.");
+                                return;
+                            }
+
                             await addDoc(collection(db, 'Reservations'), {
                                 tripId: trip.id,
                                 passengerId: user.uid,
+                                passengerName: userData?.fullName || 'Yolcu',
                                 driverId: trip.driverId,
                                 status: 'Bekliyor',
+                                isReviewed: false,
                                 createdAt: new Date().toISOString(),
                                 tripInfo: {
-                                    origin: trip.origin,
-                                    destination: trip.destination,
+                                    origin: bookingOrigin,
+                                    destination: bookingDestination,
+                                    fullOrigin: trip.fullOrigin || trip.origin,
+                                    fullDestination: trip.fullDestination || trip.destination,
                                     date: trip.date,
                                     time: trip.time,
                                     price: trip.price
@@ -330,7 +390,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         }
     };
 
-    const cancelReservation = async (reservationId: string) => {
+    const cancelReservation = async (reservation: any) => {
         Alert.alert(
             "İptal Onayı",
             "Bu rezervasyonu iptal etmek istediğinize emin misiniz?",
@@ -339,9 +399,22 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 {
                     text: "Evet, İptal Et", style: "destructive", onPress: async () => {
                         try {
-                            await updateDoc(doc(db, 'Reservations', reservationId), {
+                            const wasApproved = reservation.status === 'Onaylandı';
+                            await updateDoc(doc(db, 'Reservations', reservation.id), {
                                 status: 'İptal Edildi'
                             });
+                            if (wasApproved && reservation.tripId) {
+                                const tripRef = doc(db, 'Trips', reservation.tripId);
+                                const tripSnap = await getDoc(tripRef);
+                                if (tripSnap.exists()) {
+                                    const data = tripSnap.data();
+                                    const totalSeats = data.totalSeats ?? 3;
+                                    const currentAvailable = data.availableSeats ?? 0;
+                                    await updateDoc(tripRef, {
+                                        availableSeats: Math.min(totalSeats, currentAvailable + 1)
+                                    });
+                                }
+                            }
                             Alert.alert('Bilgi', 'Rezervasyonunuz iptal edildi.');
                         } catch (error: any) {
                             Alert.alert('Hata', 'İptal işlemi başarısız: ' + error.message);
@@ -357,20 +430,47 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
 
         setSubmittingReview(true);
         try {
+            const targetDriverId = selectedReservationForRating.driverId;
+
             await addDoc(collection(db, 'Reviews'), {
                 tripId: selectedReservationForRating.tripId,
-                driverId: selectedReservationForRating.driverId,
+                driverId: targetDriverId,
                 passengerId: auth.currentUser?.uid,
                 passengerName: userData?.fullName || 'Bilinmeyen Yolcu',
                 rating: ratingValue,
-                comment: reviewText,
+                comment: reviewText.trim(),
                 createdAt: new Date().toISOString()
             });
 
-            // Yorum yapıldıktan sonra aynı yolculuk için bir daha çıkmasın diye (opsiyonel) rezervasyona not düşebiliriz
             await updateDoc(doc(db, 'Reservations', selectedReservationForRating.id), {
                 isReviewed: true
             });
+
+            // Sürücünün ortalama puanını Users ve (varsa) ActiveDrivers koleksiyonuna senkronize et
+            if (targetDriverId) {
+                const reviewsSnap = await getDocs(
+                    query(collection(db, 'Reviews'), where('driverId', '==', targetDriverId))
+                );
+                if (!reviewsSnap.empty) {
+                    let sum = 0;
+                    reviewsSnap.forEach((d) => {
+                        sum += Number(d.data().rating || 5);
+                    });
+                    const reviewCount = reviewsSnap.size;
+                    const avgRating = Number((sum / reviewCount).toFixed(1));
+
+                    await updateDoc(doc(db, 'Users', targetDriverId), {
+                        rating: avgRating,
+                        reviewCount
+                    }).catch(console.error);
+
+                    const activeDriverRef = doc(db, 'ActiveDrivers', targetDriverId);
+                    const activeDriverSnap = await getDoc(activeDriverRef);
+                    if (activeDriverSnap.exists()) {
+                        await updateDoc(activeDriverRef, { rating: avgRating }).catch(console.error);
+                    }
+                }
+            }
 
             Alert.alert("Başarılı", "Değerlendirmeniz için teşekkür ederiz!");
             setIsRatingModalVisible(false);
@@ -449,17 +549,37 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     ))}
                 </ScrollView>
 
-                <Text style={styles.label}>Tarih</Text>
-                <TouchableOpacity
-                    style={styles.input}
-                    onPress={() => setShowDatePicker(true)}
-                    activeOpacity={0.8}
-                >
-                    <Text style={{ color: '#FFFFFF', fontSize: 16 }}>
-                        {`${searchDate.getDate().toString().padStart(2, '0')}/${(searchDate.getMonth() + 1).toString().padStart(2, '0')}/${searchDate.getFullYear()}`}
-                    </Text>
-                </TouchableOpacity>
-                {showDatePicker && (
+                <View style={[styles.row, { justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }]}>
+                    <Text style={[styles.label, { marginBottom: 0 }]}>Tarih Filtresi</Text>
+                    <TouchableOpacity
+                        onPress={() => setFilterByDate(!filterByDate)}
+                        activeOpacity={0.8}
+                        style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 8,
+                            backgroundColor: filterByDate ? 'rgba(255, 152, 0, 0.15)' : '#333333',
+                            borderWidth: 1,
+                            borderColor: filterByDate ? '#FF9800' : '#555555',
+                        }}
+                    >
+                        <Text style={{ color: filterByDate ? '#FF9800' : '#AAAAAA', fontSize: 12, fontWeight: 'bold' }}>
+                            {filterByDate ? '✓ Seçili Tarih' : 'Tüm Tarihler'}
+                        </Text>
+                    </TouchableOpacity>
+                </View>
+                {filterByDate && (
+                    <TouchableOpacity
+                        style={styles.input}
+                        onPress={() => setShowDatePicker(true)}
+                        activeOpacity={0.8}
+                    >
+                        <Text style={{ color: '#FFFFFF', fontSize: 16 }}>
+                            {`${searchDate.getDate().toString().padStart(2, '0')}/${(searchDate.getMonth() + 1).toString().padStart(2, '0')}/${searchDate.getFullYear()}`}
+                        </Text>
+                    </TouchableOpacity>
+                )}
+                {showDatePicker && filterByDate && (
                     <DateTimePicker
                         value={searchDate}
                         mode="date"
@@ -476,14 +596,23 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 </TouchableOpacity>
             </View>
 
-            {searchResults.length > 0 && <Text style={styles.subTitle}>Arama Sonuçları</Text>}
+            {searchResults.length > 0 && <Text style={styles.subTitle}>Arama Sonuçları ({searchResults.length})</Text>}
 
             {searchResults.map((trip) => (
                 <View key={trip.id} style={styles.tripCard}>
                     <View style={styles.tripHeader}>
-                        <View>
-                            <Text style={styles.tripRoute}>{trip.origin} ➔ {trip.destination}</Text>
-                            <Text style={styles.tripTime}>📅 {trip.date} - 🕒 {trip.time}</Text>
+                        <View style={{ flex: 1, marginRight: 8 }}>
+                            <Text style={styles.tripRoute}>
+                                {trip.passengerOrigin || trip.origin} ➔ {trip.passengerDestination || trip.destination}
+                            </Text>
+                            {trip.isSegment && (
+                                <Text style={{ color: '#FF9800', fontSize: 12, marginBottom: 2 }}>
+                                    🛣️ Ana Sefer: {trip.fullOrigin} ➔ {trip.fullDestination}
+                                </Text>
+                            )}
+                            <Text style={styles.tripTime}>
+                                📅 {trip.date} - 🕒 {trip.time} • 💺 {trip.availableSeats ?? 3} Boş
+                            </Text>
                         </View>
                         <Text style={styles.tripPrice}>₺ {trip.price}</Text>
                     </View>
@@ -494,10 +623,15 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         onPress={() => fetchDriverProfile(trip.driverId)}
                     >
                         <View style={styles.driverProfileBadge}>
-                            <Text style={styles.driverInitials}>SÜ</Text>
+                            <Text style={styles.driverInitials}>
+                                {trip.driverName ? trip.driverName.substring(0, 2).toUpperCase() : 'SÜ'}
+                            </Text>
                         </View>
                         <View style={styles.driverDetails}>
-                            <Text style={styles.driverName}>Sürücü ID: {trip.driverId.substring(0, 5)}... <Text style={{ fontSize: 12, color: '#4CAF50' }}>(İncele)</Text></Text>
+                            <Text style={styles.driverName}>
+                                {trip.driverName || `Sürücü ID: ${trip.driverId.substring(0, 5)}...`}{' '}
+                                <Text style={{ fontSize: 12, color: '#4CAF50' }}>(İncele)</Text>
+                            </Text>
                             <Text style={styles.driverRating}>Araç Tipi: {trip.vehicleType}</Text>
                         </View>
                     </TouchableOpacity>
@@ -517,23 +651,27 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             {myReservations.length === 0 ? (
                 <Text style={{ color: '#AAAAAA' }}>Henüz bir biletiniz veya rezervasyonunuz bulunmuyor.</Text>
             ) : (
-                myReservations.map((res) => (
-                    <View key={res.id} style={[styles.card, res.status === 'Onaylandı' ? styles.ticketCard : {}]}>
+                myReservations.map((res) => {
+                    const liveTripStatus = tripStatuses[res.tripId] || res.liveTripStatus;
+                    const effectiveStatus = liveTripStatus === 'İptal Edildi' ? 'Sefer İptal Edildi' : res.status;
+
+                    return (
+                    <View key={res.id} style={[styles.card, res.status === 'Onaylandı' && liveTripStatus !== 'İptal Edildi' ? styles.ticketCard : {}]}>
                         <View style={styles.ticketHeader}>
                             <Text style={styles.ticketRoute}>{res.tripInfo?.origin} ➔ {res.tripInfo?.destination}</Text>
                             <Text style={[
-                                res.status === 'Onaylandı' ? styles.statusApproved :
-                                    res.status === 'Bekliyor' ? styles.statusPending :
+                                effectiveStatus === 'Onaylandı' ? styles.statusApproved :
+                                    effectiveStatus === 'Bekliyor' ? styles.statusPending :
                                         { color: '#F44336', fontWeight: 'bold' }
                             ]}>
-                                {res.status}
+                                {effectiveStatus}
                             </Text>
                         </View>
 
                         <Text style={styles.tripTime}>📅 {res.tripInfo?.date} - 🕒 {res.tripInfo?.time} | ₺ {res.tripInfo?.price}</Text>
 
                         {/* Canlı sefer durumu "Tamamlandı" ise ve rezervasyon Onaylandı ise değerlendirme butonu göster */}
-                        {res.status === 'Onaylandı' && res.liveTripStatus === 'Tamamlandı' && !res.isReviewed && (
+                        {res.status === 'Onaylandı' && liveTripStatus === 'Tamamlandı' && !res.isReviewed && (
                             <TouchableOpacity
                                 style={[styles.primaryButton, { marginTop: 12, backgroundColor: '#4CAF50' }]}
                                 activeOpacity={0.8}
@@ -546,23 +684,24 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                             </TouchableOpacity>
                         )}
 
-                        {res.status === 'Onaylandı' && res.liveTripStatus === 'Tamamlandı' && res.isReviewed && (
+                        {res.status === 'Onaylandı' && liveTripStatus === 'Tamamlandı' && res.isReviewed && (
                             <View style={{ marginTop: 12, padding: 8, backgroundColor: 'rgba(76, 175, 80, 0.2)', borderRadius: 8, alignItems: 'center' }}>
                                 <Text style={{ color: '#4CAF50', fontWeight: 'bold' }}>Değerlendirildi ⭐</Text>
                             </View>
                         )}
 
-                        {res.liveTripStatus !== 'Tamamlandı' && res.status !== 'İptal Edildi' && res.status !== 'Reddedildi' && (
+                        {liveTripStatus !== 'Tamamlandı' && liveTripStatus !== 'İptal Edildi' && res.status !== 'İptal Edildi' && res.status !== 'Reddedildi' && (
                             <TouchableOpacity
                                 style={[styles.dangerButtonOutline, { marginTop: 12 }]}
                                 activeOpacity={0.8}
-                                onPress={() => cancelReservation(res.id)}
+                                onPress={() => cancelReservation(res)}
                             >
                                 <Text style={styles.dangerButtonText}>İptal Et</Text>
                             </TouchableOpacity>
                         )}
                     </View>
-                ))
+                    );
+                })
             )}
         </ScrollView>
     );
@@ -611,7 +750,23 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     </Text>
                     <Text style={{ color: '#AAAAAA' }}>Hedef: {currentInstantRide.destination}</Text>
 
-                    {/* İptal Etme eklenebilir. Basitlik açısından atlandı. */}
+                    {currentInstantRide.status === 'pending' && (
+                        <TouchableOpacity
+                            style={[styles.dangerButtonOutline, { marginTop: 12, paddingVertical: 8 }]}
+                            onPress={async () => {
+                                try {
+                                    await updateDoc(doc(db, 'InstantRides', currentInstantRide.id), {
+                                        status: 'cancelled',
+                                        updatedAt: new Date().toISOString()
+                                    });
+                                } catch (err) {
+                                    console.error('Anlık sürüş iptal hatası:', err);
+                                }
+                            }}
+                        >
+                            <Text style={styles.dangerButtonText}>Çağrıyı İptal Et</Text>
+                        </TouchableOpacity>
+                    )}
                 </View>
             )}
 

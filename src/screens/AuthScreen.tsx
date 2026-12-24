@@ -28,7 +28,12 @@ export default function AuthScreen({ onLogin }: { onLogin?: (role: 'Yolcu' | 'S�
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async () => {
-    if (!email || !password || (!isLogin && (!fullName || !username || !phone))) {
+    const cleanEmail = email.trim();
+    const cleanFullName = fullName.trim();
+    const cleanUsername = username.trim();
+    const cleanPhone = phone.trim();
+
+    if (!cleanEmail || !password || (!isLogin && (!cleanFullName || !cleanUsername || !cleanPhone))) {
       Alert.alert('Hata', 'Lütfen tüm alanları doldurun.');
       return;
     }
@@ -36,8 +41,8 @@ export default function AuthScreen({ onLogin }: { onLogin?: (role: 'Yolcu' | 'S�
     setLoading(true);
     try {
       if (isLogin) {
-        console.log('Login attempt:', { email });
-        const userCredential = await signInWithEmailAndPassword(auth, email, password);
+        console.log('Login attempt:', { email: cleanEmail });
+        const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
         const user = userCredential.user;
 
         // Firestore'dan rol bilgisini çekiyoruz
@@ -52,29 +57,29 @@ export default function AuthScreen({ onLogin }: { onLogin?: (role: 'Yolcu' | 'S�
               'Rol Uyuşmazlığı',
               `Bu hesap bir ${userData.role} hesabıdır. Lütfen üst kısımdan doğru rolü seçerek tekrar giriş yapın.`
             );
-            // Uyarı gösterildikten sonra Firebase oturumunu kapatıyoruz (isteğe bağlı)
-            auth.signOut();
+            await auth.signOut();
             return;
           }
 
           if (onLogin) onLogin(userData.role as 'Yolcu' | 'Sürücü');
         } else {
           Alert.alert('Hata', 'Kullanıcı verisi bulunamadı.');
+          await auth.signOut();
         }
 
       } else {
-        console.log('Register attempt:', { email, role });
-        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        console.log('Register attempt:', { email: cleanEmail, role });
+        const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
         const user = userCredential.user;
 
         // Kullanıcıyı Firestore'a kaydediyoruz
         await setDoc(doc(db, 'Users', user.uid), {
           uid: user.uid,
-          username,
-          email,
+          username: cleanUsername,
+          email: cleanEmail,
           role,
-          fullName,
-          phone,
+          fullName: cleanFullName,
+          phone: cleanPhone,
           walletBalance: 0,
           rating: 5.0,
           reviewCount: 0,

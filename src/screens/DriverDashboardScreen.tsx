@@ -1,7 +1,7 @@
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Location from 'expo-location';
 import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -149,6 +149,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const [showMinutePicker, setShowMinutePicker] = useState(false);
     const [price, setPrice] = useState('');
     const [vehicle, setVehicle] = useState('Sedan');
+    const [seats, setSeats] = useState('3');
 
     const [loading, setLoading] = useState(false);
     const [trips, setTrips] = useState<any[]>([]);
@@ -162,6 +163,10 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const [locationSubscription, setLocationSubscription] = useState<Location.LocationSubscription | null>(null);
     const [incomingRide, setIncomingRide] = useState<any>(null);
     const [activeInstantRides, setActiveInstantRides] = useState<any[]>([]);
+
+    const isOnlineRef = useRef(false);
+    const isAvailableRef = useRef(true);
+    const locationSubRef = useRef<Location.LocationSubscription | null>(null);
 
     // Profil Düzenleme State'leri
     const [isEditingProfile, setIsEditingProfile] = useState(false);
@@ -255,13 +260,16 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             unsubscribeTrips();
             unsubscribeRes();
             unsubscribeReviews();
+            unsubscribeInstant();
             unsubscribeInstantRides();
-            if (locationSubscription) {
-                locationSubscription.remove();
+            if (locationSubRef.current) {
+                locationSubRef.current.remove();
+                locationSubRef.current = null;
             }
             // Sürücü çıkış yaptığında onu ActiveDrivers'dan sil
-            if (isOnline) {
+            if (isOnlineRef.current) {
                 deleteDoc(doc(db, 'ActiveDrivers', user.uid)).catch(console.error);
+                isOnlineRef.current = false;
             }
         };
     }, []);
@@ -269,6 +277,10 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     // Rota ve Ücret Tahmini Effect'i
     useEffect(() => {
         if (origin && destination && vehicle) {
+            if (origin === destination) {
+                setPrice('');
+                return;
+            }
             const { distance } = calculateRoute(origin, destination);
             if (distance > 0) {
                 const suggestedPrice = calculateSuggestedPrice(distance, vehicle);
@@ -277,6 +289,12 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
         }
     }, [origin, destination, vehicle]);
 
+    useEffect(() => {
+        if (vehicle !== 'Minivan' && Number(seats) > 4) {
+            setSeats('4');
+        }
+    }, [vehicle, seats]);
+
     // Online/Offline Durumunu Değiştirme
     const toggleOnlineStatus = async () => {
         const user = auth.currentUser;
@@ -284,6 +302,10 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
 
         if (isOnline) {
             // Offline ol
+            if (locationSubRef.current) {
+                locationSubRef.current.remove();
+                locationSubRef.current = null;
+            }
             if (locationSubscription) {
                 locationSubscription.remove();
                 setLocationSubscription(null);
@@ -293,6 +315,8 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             } catch (err) {
                 console.error("Offline olurken hata:", err);
             }
+            isOnlineRef.current = false;
+            isAvailableRef.current = true;
             setIsOnline(false);
             setCurrentLocation(null);
             Alert.alert("Bilgi", "Artık çevrimdışısınız. Anlık sürüş istekleri almayacaksınız.");
@@ -310,6 +334,9 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                 const location = await Location.getCurrentPositionAsync({});
                 setCurrentLocation(location);
 
+                const hasAcceptedRide = activeInstantRides.some(r => r.status === 'accepted');
+                isAvailableRef.current = !hasAcceptedRide;
+
                 // Veritabanına yaz
                 await setDoc(doc(db, 'ActiveDrivers', user.uid), {
                     driverId: user.uid,
@@ -318,7 +345,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                     vehicleType: vehicle,
                     latitude: location.coords.latitude,
                     longitude: location.coords.longitude,
-                    isAvailable: true,
+                    isAvailable: isAvailableRef.current,
                     updatedAt: new Date().toISOString()
                 });
 
@@ -338,12 +365,14 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                             vehicleType: vehicle,
                             latitude: newLocation.coords.latitude,
                             longitude: newLocation.coords.longitude,
-                            isAvailable: true,
+                            isAvailable: isAvailableRef.current,
                             updatedAt: new Date().toISOString()
                         }, { merge: true }).catch(console.error);
                     }
                 );
 
+                locationSubRef.current = sub;
+                isOnlineRef.current = true;
                 setLocationSubscription(sub);
                 setIsOnline(true);
                 Alert.alert("Başarılı", "Artık çevrimiçisiniz! Haritadaki yolcular sizi görebilir.");
@@ -356,26 +385,54 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
         }
     };
 
-    const handleAcceptInstantRide = async () => {
-        if (!incomingRide) return;
+    const acceptInstantRideById = async (rideId: string) => {
         try {
-            await updateDoc(doc(db, 'InstantRides', incomingRide.id), {
+            await updateDoc(doc(db, 'InstantRides', rideId), {
                 status: 'accepted',
                 updatedAt: new Date().toISOString()
             });
-            Alert.alert("Başarılı", "Yolcuya gidiyorsunuz! Lütfen iletişime geçin.");
-            setIncomingRide(null); // Modalı kapat
-            // ActiveDrivers collection'da isAvailable değerini false yapabiliriz
+            isAvailableRef.current = false;
+            if (incomingRide?.id === rideId) {
+                setIncomingRide(null);
+            }
             const user = auth.currentUser;
-            if (user && isOnline) {
+            if (user && isOnlineRef.current) {
                 await updateDoc(doc(db, 'ActiveDrivers', user.uid), {
-                    isAvailable: false
+                    isAvailable: false,
+                    updatedAt: new Date().toISOString()
                 });
             }
+            Alert.alert("Başarılı", "Yolcuya gidiyorsunuz! Lütfen iletişime geçin.");
         } catch (error) {
             console.error("Yolculuk kabul edilirken hata:", error);
             Alert.alert("Hata", "Yolculuk kabul edilemedi.");
         }
+    };
+
+    const completeInstantRideById = async (rideId: string) => {
+        try {
+            await updateDoc(doc(db, 'InstantRides', rideId), {
+                status: 'completed',
+                updatedAt: new Date().toISOString()
+            });
+            isAvailableRef.current = true;
+            const user = auth.currentUser;
+            if (user && isOnlineRef.current) {
+                await updateDoc(doc(db, 'ActiveDrivers', user.uid), {
+                    isAvailable: true,
+                    updatedAt: new Date().toISOString()
+                });
+            }
+            Alert.alert("Başarılı", "Sürüş tamamlandı! Haritada tekrar müsait durumdasınız.");
+        } catch (error) {
+            console.error("Yolculuk tamamlanırken hata:", error);
+            Alert.alert("Hata", "Sürüş durumu güncellenemedi.");
+        }
+    };
+
+    const handleAcceptInstantRide = async () => {
+        if (!incomingRide) return;
+        await acceptInstantRideById(incomingRide.id);
     };
 
     const handleRejectInstantRide = async () => {
@@ -424,6 +481,24 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             return;
         }
 
+        if (origin === destination) {
+            Alert.alert('Geçersiz Güzergâh', 'Kalkış ve varış şehri aynı olamaz.');
+            return;
+        }
+
+        const numericPrice = Number(price);
+        const numericSeats = Number(seats);
+        if (isNaN(numericPrice) || numericPrice <= 0) {
+            Alert.alert('Geçersiz Ücret', 'Lütfen geçerli bir kişi başı ücret girin.');
+            return;
+        }
+
+        const { distance, path } = calculateRoute(origin, destination);
+        if (distance <= 0 || path.length < 2) {
+            Alert.alert('Rota Bulunamadı', 'Seçilen şehirler arasında geçerli bir bağlantı bulunamadı.');
+            return;
+        }
+
         setLoading(true);
         try {
             const user = auth.currentUser;
@@ -433,18 +508,20 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             }
 
             const formattedDate = `${date.getDate().toString().padStart(2, '0')}/${(date.getMonth() + 1).toString().padStart(2, '0')}/${date.getFullYear()}`;
-            const { distance, path } = calculateRoute(origin, destination);
 
             await addDoc(collection(db, 'Trips'), {
                 driverId: user.uid,
+                driverName: userData?.fullName || 'Sürücü',
                 origin,
                 destination,
                 route: path,
                 distance,
                 date: formattedDate,
                 time: `${selectedHour}:${selectedMinute}`,
-                price: Number(price),
+                price: numericPrice,
                 vehicleType: vehicle,
+                totalSeats: numericSeats,
+                availableSeats: numericSeats,
                 status: 'Aktif',
                 createdAt: new Date().toISOString()
             });
@@ -456,6 +533,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             setSelectedHour('12');
             setSelectedMinute('00');
             setPrice('');
+            setSeats('3');
             setActiveTab('Seferlerim');
         } catch (error: any) {
             console.error("Sefer oluşturma hatası:", error);
@@ -466,12 +544,28 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     };
 
     // Sekmelerin Render Fonksiyonları
-    const handleAcceptReservation = async (reservationId: string) => {
+    const handleAcceptReservation = async (req: any) => {
         try {
-            await updateDoc(doc(db, 'Reservations', reservationId), {
+            const tripRef = doc(db, 'Trips', req.tripId);
+            const tripSnap = await getDoc(tripRef);
+            if (!tripSnap.exists()) {
+                Alert.alert('Hata', 'İlgili sefer kaydı bulunamadı.');
+                return;
+            }
+            const tripData = tripSnap.data();
+            const currentAvailable = tripData.availableSeats ?? 3;
+            if (currentAvailable <= 0) {
+                Alert.alert('Koltuk Dolu', 'Bu seferde boş koltuk kalmadığı için yeni yolcu onaylanamaz.');
+                return;
+            }
+
+            await updateDoc(doc(db, 'Reservations', req.id), {
                 status: 'Onaylandı'
             });
-            Alert.alert('Bilgi', 'Rezervasyon talebi onaylandı.');
+            await updateDoc(tripRef, {
+                availableSeats: currentAvailable - 1
+            });
+            Alert.alert('Bilgi', `Rezervasyon onaylandı. Kalan boş koltuk: ${currentAvailable - 1}`);
         } catch (error: any) {
             Alert.alert('Hata', 'Onaylama işlemi başarısız: ' + error.message);
         }
@@ -618,6 +712,21 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         onChangeText={setPrice}
                     />
 
+                    {origin !== '' && destination !== '' && origin !== destination && (() => {
+                        const preview = calculateRoute(origin, destination);
+                        if (preview.distance <= 0) return null;
+                        return (
+                            <View style={{ backgroundColor: 'rgba(255, 152, 0, 0.12)', borderRadius: 10, padding: 12, marginBottom: 16, borderWidth: 1, borderColor: 'rgba(255, 152, 0, 0.4)' }}>
+                                <Text style={{ color: '#FF9800', fontWeight: 'bold', fontSize: 13, marginBottom: 4 }}>
+                                    🛣️ Hesaplanan En Kısa Rota ({preview.distance} km)
+                                </Text>
+                                <Text style={{ color: '#FFFFFF', fontSize: 14 }}>
+                                    {preview.path.join(' ➔ ')}
+                                </Text>
+                            </View>
+                        );
+                    })()}
+
                     <Text style={styles.label}>Araç Tipi</Text>
                     <View style={styles.vehicleButtons}>
                         {['Sedan', 'SUV', 'Minivan'].map((type) => (
@@ -628,6 +737,21 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                             >
                                 <Text style={[styles.vehicleText, vehicle === type && styles.activeVehicleText]}>
                                     {type}
+                                </Text>
+                            </TouchableOpacity>
+                        ))}
+                    </View>
+
+                    <Text style={styles.label}>Paylaşılacak Boş Koltuk Sayısı</Text>
+                    <View style={styles.vehicleButtons}>
+                        {(vehicle === 'Minivan' ? ['1', '2', '3', '4', '5', '6'] : ['1', '2', '3', '4']).map((seatCount) => (
+                            <TouchableOpacity
+                                key={`seat-${seatCount}`}
+                                style={[styles.vehicleButton, seats === seatCount && styles.activeVehicleButton]}
+                                onPress={() => setSeats(seatCount)}
+                            >
+                                <Text style={[styles.vehicleText, seats === seatCount && styles.activeVehicleText]}>
+                                    {seatCount}
                                 </Text>
                             </TouchableOpacity>
                         ))}
@@ -666,7 +790,10 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                             </Text>
                         </View>
                         <Text style={styles.tripDetail}>📅 {trip.date} - 🕒 {trip.time}</Text>
-                        <Text style={styles.tripDetail}>💵 {trip.price} TL (Kişi Başı)</Text>
+                        <Text style={styles.tripDetail}>💵 {trip.price} TL (Kişi Başı) • 💺 Boş Koltuk: {trip.availableSeats ?? 3}/{trip.totalSeats ?? 3}</Text>
+                        {Array.isArray(trip.route) && trip.route.length > 2 && (
+                            <Text style={styles.tripDetail}>🛣️ Rota: {trip.route.join(' ➔ ')} ({trip.distance} km)</Text>
+                        )}
 
                         {/* Rezervasyon talepleri */}
                         {(() => {
@@ -679,10 +806,15 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                                     <Text style={styles.subTitle}>Rezervasyonlar ({tripReservations.length})</Text>
                                     {tripReservations.map(req => (
                                         <View key={req.id} style={styles.requestItem}>
-                                            <View>
+                                            <View style={{ flex: 1, marginRight: 8 }}>
                                                 <Text style={styles.requestName}>
-                                                    Yolcu ID: {req.passengerId.substring(0, 5)}...
+                                                    {req.passengerName || `Yolcu ID: ${req.passengerId.substring(0, 5)}...`}
                                                 </Text>
+                                                {req.tripInfo?.origin && req.tripInfo?.destination && (
+                                                    <Text style={styles.requestDetail}>
+                                                        📍 {req.tripInfo.origin} ➔ {req.tripInfo.destination} (₺{req.tripInfo.price})
+                                                    </Text>
+                                                )}
                                                 <Text style={[styles.requestDetail, {
                                                     color: req.status === 'Onaylandı' ? '#4CAF50' : '#FF9800',
                                                     fontWeight: 'bold'
@@ -692,7 +824,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                                             </View>
                                             {req.status === 'Bekliyor' && (
                                                 <View style={styles.actionButtons}>
-                                                    <TouchableOpacity style={styles.acceptButton} onPress={() => handleAcceptReservation(req.id)}>
+                                                    <TouchableOpacity style={styles.acceptButton} onPress={() => handleAcceptReservation(req)}>
                                                         <Text style={styles.actionButtonText}>✓</Text>
                                                     </TouchableOpacity>
                                                     <TouchableOpacity style={styles.rejectButton} onPress={() => handleRejectReservation(req.id)}>
@@ -789,16 +921,17 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                                 <TouchableOpacity
                                     style={[styles.dangerButtonOutline, { flex: 1, paddingVertical: 10 }]}
                                     onPress={async () => {
-                                        await updateDoc(doc(db, 'InstantRides', ride.id), { status: 'rejected' });
+                                        await updateDoc(doc(db, 'InstantRides', ride.id), {
+                                            status: 'rejected',
+                                            updatedAt: new Date().toISOString()
+                                        });
                                     }}
                                 >
                                     <Text style={styles.dangerButtonText}>Reddet</Text>
                                 </TouchableOpacity>
                                 <TouchableOpacity
                                     style={[styles.primaryButton, { flex: 1, marginTop: 0, paddingVertical: 10 }]}
-                                    onPress={async () => {
-                                        await updateDoc(doc(db, 'InstantRides', ride.id), { status: 'accepted' });
-                                    }}
+                                    onPress={() => acceptInstantRideById(ride.id)}
                                 >
                                     <Text style={styles.primaryButtonText}>Kabul Et</Text>
                                 </TouchableOpacity>
@@ -807,10 +940,7 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         {ride.status === 'accepted' && (
                             <TouchableOpacity
                                 style={[styles.primaryButton, { backgroundColor: '#4CAF50', marginTop: 15 }]}
-                                onPress={async () => {
-                                    await updateDoc(doc(db, 'InstantRides', ride.id), { status: 'completed' });
-                                    Alert.alert("Başarılı", "Sürüş tamamlandı olarak işaretlendi!");
-                                }}
+                                onPress={() => completeInstantRideById(ride.id)}
                             >
                                 <Text style={styles.primaryButtonText}>Sürüşü Tamamla</Text>
                             </TouchableOpacity>
@@ -1050,6 +1180,15 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                             {
                                 text: "Çıkış Yap", style: "destructive", onPress: async () => {
                                     try {
+                                        const currentUser = auth.currentUser;
+                                        if (locationSubRef.current) {
+                                            locationSubRef.current.remove();
+                                            locationSubRef.current = null;
+                                        }
+                                        if (currentUser && isOnlineRef.current) {
+                                            isOnlineRef.current = false;
+                                            await deleteDoc(doc(db, 'ActiveDrivers', currentUser.uid)).catch(console.error);
+                                        }
                                         await auth.signOut();
                                         if (onLogout) {
                                             onLogout();
