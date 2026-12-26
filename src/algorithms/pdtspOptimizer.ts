@@ -2,6 +2,10 @@ import { GeoPoint, urbanRoadDistanceKm } from './geoGraph';
 
 export interface LabeledLocation extends GeoPoint {
     label: string;
+    /** Kalkış anından (t = 0 dk) itibaren en erken servis başlangıç dakikası (e_i) */
+    earliestMinute?: number;
+    /** Kalkış anından (t = 0 dk) itibaren SLA son teslim/alış dakikası (l_i) */
+    latestMinute?: number;
 }
 
 export interface PDTSPRequest {
@@ -20,6 +24,9 @@ export interface PDTSPStop extends LabeledLocation {
     deltaLoad: number;
     requestIndex: number;
     pairedStopIndex: number;
+    earliestMinute: number;
+    latestMinute: number;
+    hasTimeWindow: boolean;
 }
 
 export interface OrderedStopStep {
@@ -28,21 +35,40 @@ export interface OrderedStopStep {
     legDistanceKm: number;
     cumulativeDistanceKm: number;
     loadAfterStop: number;
+    arrivalMinute: number;
+    serviceStartMinute: number;
+    waitingMinutes: number;
+    latenessMinutes: number;
+    isWithinWindow: boolean;
 }
 
-export type PDTSPAlgorithmId = 'Sequential' | 'Greedy-NN' | '2-Opt+' | 'SimulatedAnnealing' | 'ACO';
+export type PDTSPAlgorithmId =
+    | 'Sequential'
+    | 'Greedy-NN'
+    | '2-Opt+'
+    | 'SimulatedAnnealing'
+    | 'GeneticAlgorithm'
+    | 'ACO';
 
 export interface PDTSPRouteResult {
     algorithmId: PDTSPAlgorithmId;
     algorithmName: string;
     complexity: string;
     totalDistanceKm: number;
+    objectiveCost: number;
     estimatedMinutes: number;
     executionTimeMs: number;
     iterations: number;
     maxLoadObserved: number;
     vehicleCapacity: number;
     isFeasible: boolean;
+    enforceTimeWindows: boolean;
+    onTimeStopCount: number;
+    totalStopCount: number;
+    slaCompliancePercent: number;
+    totalLatenessMinutes: number;
+    totalWaitingMinutes: number;
+    timeWindowPenaltyKm: number;
     improvementVsSequentialPercent: number;
     improvementVsGreedyPercent: number;
     fuelSavedLiters: number;
@@ -55,6 +81,7 @@ export interface PDTSPRouteResult {
 export interface PDTSPBenchmarkReport {
     driverStart: LabeledLocation;
     vehicleCapacity: number;
+    enforceTimeWindows: boolean;
     requestCount: number;
     stopCount: number;
     baselineSequential: PDTSPRouteResult;
@@ -71,6 +98,13 @@ export interface PDTSPPresetScenario {
     driverStart: LabeledLocation;
     requests: PDTSPRequest[];
 }
+
+/** Şehir içi ortalama hız (36 km/sa = 0.6 km/dk) ve durak başı indi-bindi süresi */
+const URBAN_SPEED_KMH = 36;
+const STOP_DWELL_MINUTES = 1.5;
+/** PDPTW esnek zaman penceresi (soft time-window) ceza katsayıları (km eşdeğeri / dk) */
+const LATENESS_PENALTY_KM_PER_MIN = 1.35;
+const WAITING_PENALTY_KM_PER_MIN = 0.12;
 
 const nowMs = (): number => {
     if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
@@ -104,6 +138,27 @@ export const buildStopsAndDistanceMatrix = (
         const pickupIndex = rIdx * 2;
         const dropoffIndex = rIdx * 2 + 1;
 
+        const directToPickupKm = urbanRoadDistanceKm(driverStart, req.pickup);
+        const directRideKm = urbanRoadDistanceKm(req.pickup, req.dropoff);
+        const directToPickupMin = (directToPickupKm / URBAN_SPEED_KMH) * 60;
+        const directRideMin = (directRideKm / URBAN_SPEED_KMH) * 60;
+
+        const pEarliest =
+            typeof req.pickup.earliestMinute === 'number' ? Math.max(0, req.pickup.earliestMinute) : 0;
+        const pLatest =
+            typeof req.pickup.latestMinute === 'number'
+                ? Math.max(pEarliest + 5, req.pickup.latestMinute)
+                : Math.round(directToPickupMin * 2.1 + 16);
+
+        const dEarliest =
+            typeof req.dropoff.earliestMinute === 'number'
+                ? Math.max(pEarliest, req.dropoff.earliestMinute)
+                : Math.max(pEarliest + 4, Math.round((directToPickupMin + directRideMin) * 0.75));
+        const dLatest =
+            typeof req.dropoff.latestMinute === 'number'
+                ? Math.max(dEarliest + 5, req.dropoff.latestMinute)
+                : Math.round((directToPickupMin + directRideMin) * 2.25 + 24);
+
         stops.push({
             stopId: `${req.id}-P`,
             requestId: req.id,
@@ -115,6 +170,9 @@ export const buildStopsAndDistanceMatrix = (
             deltaLoad: seats,
             requestIndex: rIdx,
             pairedStopIndex: dropoffIndex,
+            earliestMinute: pEarliest,
+            latestMinute: pLatest,
+            hasTimeWindow: true,
         });
 
         stops.push({
@@ -128,6 +186,9 @@ export const buildStopsAndDistanceMatrix = (
             deltaLoad: -seats,
             requestIndex: rIdx,
             pairedStopIndex: pickupIndex,
+            earliestMinute: dEarliest,
+            latestMinute: dLatest,
+            hasTimeWindow: true,
         });
     });
 
@@ -193,6 +254,97 @@ export const evaluateOrderDistance = (order: number[], distMatrix: number[][]): 
     return total;
 };
 
+export interface OrderScheduleMetrics {
+    totalDistanceKm: number;
+    totalLatenessMinutes: number;
+    totalWaitingMinutes: number;
+    onTimeStopCount: number;
+    timeWindowPenaltyKm: number;
+    objectiveCost: number;
+    totalDurationMinutes: number;
+}
+
+/**
+ * Solomon (1987) PDPTW zaman çizelgesi ve amaç fonksiyonu değerlendiricisi — O(n)
+ * J(pi) = Mesafe(km) + lambda_late * ToplamGecikme(dk) + lambda_wait * ToplamBekleme(dk)
+ */
+export const evaluateOrderSchedule = (
+    order: number[],
+    stops: PDTSPStop[],
+    distMatrix: number[][],
+    enforceTimeWindows: boolean
+): OrderScheduleMetrics => {
+    if (order.length === 0) {
+        return {
+            totalDistanceKm: 0,
+            totalLatenessMinutes: 0,
+            totalWaitingMinutes: 0,
+            onTimeStopCount: 0,
+            timeWindowPenaltyKm: 0,
+            objectiveCost: 0,
+            totalDurationMinutes: 0,
+        };
+    }
+
+    let totalDistanceKm = 0;
+    let currentClock = 0;
+    let totalLatenessMinutes = 0;
+    let totalWaitingMinutes = 0;
+    let onTimeStopCount = 0;
+    let prevMatrixIdx = 0;
+
+    for (let i = 0; i < order.length; i++) {
+        const stopIdx = order[i];
+        const stop = stops[stopIdx];
+        const legKm = distMatrix[prevMatrixIdx][stopIdx + 1];
+        totalDistanceKm += legKm;
+        prevMatrixIdx = stopIdx + 1;
+
+        const travelMin = (legKm / URBAN_SPEED_KMH) * 60;
+        const arrivalMin = currentClock + travelMin;
+        const waitingMin = enforceTimeWindows
+            ? Math.max(0, stop.earliestMinute - arrivalMin)
+            : 0;
+        const serviceStartMin = arrivalMin + waitingMin;
+        const latenessMin = Math.max(0, arrivalMin - stop.latestMinute);
+
+        if (latenessMin <= 1e-6) {
+            onTimeStopCount++;
+        }
+
+        totalWaitingMinutes += waitingMin;
+        totalLatenessMinutes += latenessMin;
+        currentClock = serviceStartMin + STOP_DWELL_MINUTES;
+    }
+
+    const timeWindowPenaltyKm = enforceTimeWindows
+        ? totalLatenessMinutes * LATENESS_PENALTY_KM_PER_MIN +
+          totalWaitingMinutes * WAITING_PENALTY_KM_PER_MIN
+        : 0;
+
+    return {
+        totalDistanceKm,
+        totalLatenessMinutes,
+        totalWaitingMinutes,
+        onTimeStopCount,
+        timeWindowPenaltyKm,
+        objectiveCost: totalDistanceKm + timeWindowPenaltyKm,
+        totalDurationMinutes: currentClock,
+    };
+};
+
+const evaluateOrderObjective = (
+    order: number[],
+    stops: PDTSPStop[],
+    distMatrix: number[][],
+    enforceTimeWindows: boolean
+): number => {
+    if (!enforceTimeWindows) {
+        return evaluateOrderDistance(order, distMatrix);
+    }
+    return evaluateOrderSchedule(order, stops, distMatrix, true).objectiveCost;
+};
+
 /**
  * Mevcut durumda ziyaret edilebilecek geçerli (kısıtları ihlal etmeyen) aday durakları döndürür.
  */
@@ -219,6 +371,63 @@ const getFeasibleNextStops = (
 };
 
 /**
+ * Herhangi bir ham durak permütasyonunu (örn. OX1 Çaprazlama çıktısı) genlerin bağıl sırasını
+ * azami ölçüde koruyarak %100 geçerli bir PDTSP dizilimine dönüştüren O(n^2) Kısıt Onarım Operatörü.
+ */
+export const repairToFeasiblePDTSPOrder = (
+    rawGenes: number[],
+    stops: PDTSPStop[],
+    vehicleCapacity: number
+): number[] => {
+    const n = stops.length;
+    const seen = new Uint8Array(n);
+    const queue: number[] = [];
+
+    for (const g of rawGenes) {
+        if (g >= 0 && g < n && !seen[g]) {
+            seen[g] = 1;
+            queue.push(g);
+        }
+    }
+    for (let i = 0; i < n; i++) {
+        if (!seen[i]) queue.push(i);
+    }
+
+    const repaired: number[] = [];
+    const pickedUp = new Uint8Array(n >> 1);
+    let currentLoad = 0;
+
+    while (queue.length > 0) {
+        let progressed = false;
+        for (let idx = 0; idx < queue.length; idx++) {
+            const stopIdx = queue[idx];
+            const stop = stops[stopIdx];
+            const canVisit =
+                stop.type === 'pickup'
+                    ? currentLoad + stop.deltaLoad <= vehicleCapacity
+                    : pickedUp[stop.requestIndex] === 1;
+
+            if (canVisit) {
+                queue.splice(idx, 1);
+                repaired.push(stopIdx);
+                if (stop.type === 'pickup') {
+                    pickedUp[stop.requestIndex] = 1;
+                }
+                currentLoad += stop.deltaLoad;
+                progressed = true;
+                break;
+            }
+        }
+
+        if (!progressed) {
+            break;
+        }
+    }
+
+    return repaired;
+};
+
+/**
  * 0. Taban Çizgisi: Optimize Edilmemiş Sıralı Sürüş (P1 -> D1 -> P2 -> D2 ...)
  */
 const buildSequentialOrder = (stops: PDTSPStop[]): number[] =>
@@ -226,6 +435,7 @@ const buildSequentialOrder = (stops: PDTSPStop[]): number[] =>
 
 /**
  * 1. Kısıtlı En Yakın Komşu (Constrained Greedy Nearest Neighbor) — O(n^2)
+ * Yalnızca anlık en yakın öklid/yol komşusunu seçer (zaman pencerelerine karşı miyoptur).
  */
 const runGreedyNearestNeighbor = (
     stops: PDTSPStop[],
@@ -269,6 +479,54 @@ const runGreedyNearestNeighbor = (
 };
 
 /**
+ * Erken Teslim Tarihi Öncelikli (EDF / Solomon Urgency) Geçerli Tohum Üretici — GA başlangıç çeşitliliği için
+ */
+const buildEarliestDeadlineSeed = (
+    stops: PDTSPStop[],
+    distMatrix: number[][],
+    vehicleCapacity: number
+): number[] => {
+    const n = stops.length;
+    const visited = new Uint8Array(n);
+    const pickedUp = new Uint8Array(n >> 1);
+    const order: number[] = [];
+    let currentMatrixNode = 0;
+    let currentLoad = 0;
+    let currentClock = 0;
+
+    for (let step = 0; step < n; step++) {
+        const candidates = getFeasibleNextStops(stops, visited, pickedUp, currentLoad, vehicleCapacity);
+        let bestStop = candidates[0];
+        let bestScore = Infinity;
+
+        for (const cand of candidates) {
+            const stop = stops[cand];
+            const legKm = distMatrix[currentMatrixNode][cand + 1];
+            const arrival = currentClock + (legKm / URBAN_SPEED_KMH) * 60;
+            const slack = Math.max(0, stop.latestMinute - arrival);
+            const score = legKm * 0.65 + slack * 0.35;
+            if (score < bestScore) {
+                bestScore = score;
+                bestStop = cand;
+            }
+        }
+
+        const legKm = distMatrix[currentMatrixNode][bestStop + 1];
+        const arrival = currentClock + (legKm / URBAN_SPEED_KMH) * 60;
+        currentClock = Math.max(arrival, stops[bestStop].earliestMinute) + STOP_DWELL_MINUTES;
+        order.push(bestStop);
+        visited[bestStop] = 1;
+        if (stops[bestStop].type === 'pickup') {
+            pickedUp[stops[bestStop].requestIndex] = 1;
+        }
+        currentLoad += stops[bestStop].deltaLoad;
+        currentMatrixNode = bestStop + 1;
+    }
+
+    return order;
+};
+
+/**
  * 2. Klasik Kısıt Koruyucu 2-Opt Yerel Arama (Croes, 1958) — O(I * n^2)
  * Yalnızca geçerli alt-dizi ters çevirme (segment reversal) hareketleriyle kesişen kenarları açar.
  * PDTSP'de ters çevirme işlemi P_i -> D_i sırasını bozabildiği için yerel minimuma takılmaya açıktır.
@@ -278,11 +536,12 @@ const runTwoOptOnlyLocalSearch = (
     stops: PDTSPStop[],
     distMatrix: number[][],
     vehicleCapacity: number,
+    enforceTimeWindows = false,
     maxPasses = 25
 ): { order: number[]; iterations: number; history: number[] } => {
     let bestOrder = [...initialOrder];
-    let bestDist = evaluateOrderDistance(bestOrder, distMatrix);
-    const history: number[] = [Number(bestDist.toFixed(2))];
+    let bestObj = evaluateOrderObjective(bestOrder, stops, distMatrix, enforceTimeWindows);
+    const history: number[] = [Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2))];
     const n = bestOrder.length;
     let iterations = 0;
 
@@ -298,11 +557,16 @@ const runTwoOptOnlyLocalSearch = (
                 ];
 
                 if (!isValidPDTSPOrder(candidate, stops, vehicleCapacity)) continue;
-                const candDist = evaluateOrderDistance(candidate, distMatrix);
-                if (candDist + 1e-6 < bestDist) {
+                const candObj = evaluateOrderObjective(
+                    candidate,
+                    stops,
+                    distMatrix,
+                    enforceTimeWindows
+                );
+                if (candObj + 1e-6 < bestObj) {
                     bestOrder = candidate;
-                    bestDist = candDist;
-                    history.push(Number(bestDist.toFixed(2)));
+                    bestObj = candObj;
+                    history.push(Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2)));
                     improved = true;
                 }
             }
@@ -321,11 +585,12 @@ const polishWithFeasibleLocalSearch = (
     stops: PDTSPStop[],
     distMatrix: number[][],
     vehicleCapacity: number,
+    enforceTimeWindows = false,
     maxPasses = 30
 ): { order: number[]; iterations: number; history: number[] } => {
     let bestOrder = [...initialOrder];
-    let bestDist = evaluateOrderDistance(bestOrder, distMatrix);
-    const history: number[] = [Number(bestDist.toFixed(2))];
+    let bestObj = evaluateOrderObjective(bestOrder, stops, distMatrix, enforceTimeWindows);
+    const history: number[] = [Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2))];
     const n = bestOrder.length;
     let iterations = 0;
 
@@ -343,11 +608,16 @@ const polishWithFeasibleLocalSearch = (
                 ];
 
                 if (!isValidPDTSPOrder(candidate, stops, vehicleCapacity)) continue;
-                const candDist = evaluateOrderDistance(candidate, distMatrix);
-                if (candDist + 1e-6 < bestDist) {
+                const candObj = evaluateOrderObjective(
+                    candidate,
+                    stops,
+                    distMatrix,
+                    enforceTimeWindows
+                );
+                if (candObj + 1e-6 < bestObj) {
                     bestOrder = candidate;
-                    bestDist = candDist;
-                    history.push(Number(bestDist.toFixed(2)));
+                    bestObj = candObj;
+                    history.push(Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2)));
                     improved = true;
                 }
             }
@@ -363,11 +633,16 @@ const polishWithFeasibleLocalSearch = (
                 candidate.splice(j, 0, moved);
 
                 if (!isValidPDTSPOrder(candidate, stops, vehicleCapacity)) continue;
-                const candDist = evaluateOrderDistance(candidate, distMatrix);
-                if (candDist + 1e-6 < bestDist) {
+                const candObj = evaluateOrderObjective(
+                    candidate,
+                    stops,
+                    distMatrix,
+                    enforceTimeWindows
+                );
+                if (candObj + 1e-6 < bestObj) {
                     bestOrder = candidate;
-                    bestDist = candDist;
-                    history.push(Number(bestDist.toFixed(2)));
+                    bestObj = candObj;
+                    history.push(Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2)));
                     improved = true;
                 }
             }
@@ -380,7 +655,7 @@ const polishWithFeasibleLocalSearch = (
 };
 
 /**
- * Simulated Annealing için geçerli komşu çözüm üretici (öncelik sınırlarına saygılı rastgele komşuluk)
+ * Simulated Annealing ve GA Mutasyonu için geçerli komşu çözüm üretici (öncelik sınırlarına saygılı)
  */
 const generateFeasibleNeighbor = (
     currentOrder: number[],
@@ -455,24 +730,25 @@ const generateFeasibleNeighbor = (
 };
 
 /**
- * 3. Tavlama Benzetimi (Simulated Annealing - SA) Metasezgisel PDTSP Çözücü
- * P(kabul) = exp(-DeltaE / T), T_{k+1} = alpha * T_k soğutma çizelgesi ile yerel minimumlardan kaçar.
+ * 3. Tavlama Benzetimi (Simulated Annealing - SA) Metasezgisel PDPTW Çözücü — O(K * n)
+ * P(kabul) = exp(-DeltaJ / T), T_{k+1} = alpha * T_k soğutma çizelgesi ile yerel minimumlardan kaçar.
  */
 const runSimulatedAnnealing = (
     initialOrder: number[],
     stops: PDTSPStop[],
     distMatrix: number[][],
     vehicleCapacity: number,
+    enforceTimeWindows = false,
     seed = 20261224
 ): { order: number[]; iterations: number; history: number[] } => {
     const rng = createSeededRng(seed);
     let currentOrder = [...initialOrder];
-    let currentDist = evaluateOrderDistance(currentOrder, distMatrix);
+    let currentObj = evaluateOrderObjective(currentOrder, stops, distMatrix, enforceTimeWindows);
     let bestOrder = [...currentOrder];
-    let bestDist = currentDist;
-    const history: number[] = [Number(bestDist.toFixed(2))];
+    let bestObj = currentObj;
+    const history: number[] = [Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2))];
 
-    let temperature = Math.max(12, currentDist * 0.35);
+    let temperature = Math.max(12, currentObj * 0.35);
     const minTemperature = 0.08;
     const coolingRate = 0.93;
     const stepsPerTemp = Math.max(16, stops.length * 3);
@@ -484,17 +760,22 @@ const runSimulatedAnnealing = (
             const neighbor = generateFeasibleNeighbor(currentOrder, stops, vehicleCapacity, rng);
             if (!neighbor) continue;
 
-            const neighborDist = evaluateOrderDistance(neighbor, distMatrix);
-            const delta = neighborDist - currentDist;
+            const neighborObj = evaluateOrderObjective(
+                neighbor,
+                stops,
+                distMatrix,
+                enforceTimeWindows
+            );
+            const delta = neighborObj - currentObj;
 
             if (delta < 0 || rng() < Math.exp(-delta / temperature)) {
                 currentOrder = neighbor;
-                currentDist = neighborDist;
+                currentObj = neighborObj;
 
-                if (currentDist + 1e-6 < bestDist) {
+                if (currentObj + 1e-6 < bestObj) {
                     bestOrder = [...currentOrder];
-                    bestDist = currentDist;
-                    history.push(Number(bestDist.toFixed(2)));
+                    bestObj = currentObj;
+                    history.push(Number(evaluateOrderDistance(bestOrder, distMatrix).toFixed(2)));
                 }
             }
         }
@@ -509,15 +790,230 @@ const runSimulatedAnnealing = (
 };
 
 /**
- * 4. Elitist Hibrit Karınca Kolonisi Optimizasyonu (Ant Colony Optimization - ACO)
+ * Order Crossover (OX1 - Davis, 1985) + Topolojik/Kapasite Kısıt Onarım Operatörü
+ * Ebeveyn-1'den rastgele bir alt kromozom kesiti alır, kalan genleri Ebeveyn-2'nin bağıl
+ * sırasıyla doldurur ve repairToFeasiblePDTSPOrder ile %100 geçerli yavru birey üretir.
+ */
+const orderCrossoverWithFeasibleRepair = (
+    parent1: number[],
+    parent2: number[],
+    stops: PDTSPStop[],
+    vehicleCapacity: number,
+    rng: () => number
+): number[] => {
+    const n = parent1.length;
+    if (n <= 2) return [...parent1];
+
+    let cutA = Math.floor(rng() * n);
+    let cutB = Math.floor(rng() * n);
+    if (cutA > cutB) {
+        [cutA, cutB] = [cutB, cutA];
+    }
+
+    const childRaw = new Array<number>(n).fill(-1);
+    const inSlice = new Uint8Array(n);
+
+    for (let i = cutA; i <= cutB; i++) {
+        const gene = parent1[i];
+        childRaw[i] = gene;
+        inSlice[gene] = 1;
+    }
+
+    let writePos = (cutB + 1) % n;
+    for (let idx = 0; idx < n; idx++) {
+        const candidateGene = parent2[(cutB + 1 + idx) % n];
+        if (!inSlice[candidateGene]) {
+            childRaw[writePos] = candidateGene;
+            writePos = (writePos + 1) % n;
+        }
+    }
+
+    return repairToFeasiblePDTSPOrder(childRaw, stops, vehicleCapacity);
+};
+
+/**
+ * 4. Evrimsel Genetik Algoritma (OX1 Crossover + Feasible Topological Repair) — O(G * P * n)
+ * Turnuva seçilimi (k=3), Elitizm (en iyi 2 birey), OX1 sırasal çaprazlama ve kısıt koruyucu
+ * mutasyon operatörleriyle hem mesafe hem de PDPTW zaman penceresi SLA uyumunu optimize eder.
+ */
+const runGeneticAlgorithmPDPTW = (
+    greedySeedOrder: number[],
+    stops: PDTSPStop[],
+    distMatrix: number[][],
+    vehicleCapacity: number,
+    enforceTimeWindows = false,
+    seed = 20261226
+): { order: number[]; iterations: number; history: number[] } => {
+    const rng = createSeededRng(seed);
+    const n = stops.length;
+    const populationSize = Math.min(30, Math.max(20, n * 3));
+    const generations = 34;
+    const crossoverRate = 0.88;
+    const mutationRate = 0.36;
+    const eliteCount = 2;
+
+    interface Individual {
+        order: number[];
+        cost: number;
+    }
+
+    const buildRandomFeasibleOrder = (): number[] => {
+        const visited = new Uint8Array(n);
+        const pickedUp = new Uint8Array(n >> 1);
+        const tour: number[] = [];
+        let load = 0;
+
+        for (let step = 0; step < n; step++) {
+            const cands = getFeasibleNextStops(stops, visited, pickedUp, load, vehicleCapacity);
+            const chosen = cands[Math.floor(rng() * cands.length)];
+            tour.push(chosen);
+            visited[chosen] = 1;
+            if (stops[chosen].type === 'pickup') {
+                pickedUp[stops[chosen].requestIndex] = 1;
+            }
+            load += stops[chosen].deltaLoad;
+        }
+        return tour;
+    };
+
+    let iterations = 0;
+    const evalInd = (order: number[]): Individual => {
+        iterations++;
+        return {
+            order,
+            cost: evaluateOrderObjective(order, stops, distMatrix, enforceTimeWindows),
+        };
+    };
+
+    const population: Individual[] = [evalInd([...greedySeedOrder])];
+    const edfSeed = buildEarliestDeadlineSeed(stops, distMatrix, vehicleCapacity);
+    population.push(evalInd(edfSeed));
+
+    while (population.length < populationSize) {
+        if (population.length < Math.floor(populationSize * 0.45)) {
+            const mutated =
+                generateFeasibleNeighbor(greedySeedOrder, stops, vehicleCapacity, rng) ||
+                buildRandomFeasibleOrder();
+            population.push(evalInd(mutated));
+        } else {
+            population.push(evalInd(buildRandomFeasibleOrder()));
+        }
+    }
+
+    population.sort((a, b) => a.cost - b.cost);
+    let globalBest: Individual = {
+        order: [...population[0].order],
+        cost: population[0].cost,
+    };
+    const history: number[] = [
+        Number(evaluateOrderDistance(globalBest.order, distMatrix).toFixed(2)),
+    ];
+
+    const tournamentSelect = (pop: Individual[]): Individual => {
+        let best = pop[Math.floor(rng() * pop.length)];
+        for (let t = 1; t < 3; t++) {
+            const contender = pop[Math.floor(rng() * pop.length)];
+            if (contender.cost < best.cost) {
+                best = contender;
+            }
+        }
+        return best;
+    };
+
+    for (let gen = 0; gen < generations; gen++) {
+        const nextPop: Individual[] = [];
+
+        // Elitizm: En iyi bireyleri doğrudan yeni nesle aktar
+        for (let e = 0; e < eliteCount && e < population.length; e++) {
+            nextPop.push({
+                order: [...population[e].order],
+                cost: population[e].cost,
+            });
+        }
+
+        while (nextPop.length < populationSize) {
+            const p1 = tournamentSelect(population);
+            const p2 = tournamentSelect(population);
+
+            let childOrder =
+                rng() < crossoverRate
+                    ? orderCrossoverWithFeasibleRepair(
+                          p1.order,
+                          p2.order,
+                          stops,
+                          vehicleCapacity,
+                          rng
+                      )
+                    : [...p1.order];
+
+            if (rng() < mutationRate) {
+                const mutated = generateFeasibleNeighbor(
+                    childOrder,
+                    stops,
+                    vehicleCapacity,
+                    rng
+                );
+                if (mutated) {
+                    childOrder = mutated;
+                }
+            }
+
+            nextPop.push(evalInd(childOrder));
+        }
+
+        nextPop.sort((a, b) => a.cost - b.cost);
+
+        // Memetik Elit Cilası: Her 8 nesilde bir en iyi bireye 1 geçişli kısıtlı yerel düzeltme uygula
+        if (gen % 8 === 7 || gen === generations - 1) {
+            const polished = polishWithFeasibleLocalSearch(
+                nextPop[0].order,
+                stops,
+                distMatrix,
+                vehicleCapacity,
+                enforceTimeWindows,
+                1
+            );
+            iterations += polished.iterations;
+            const polishedCost = evaluateOrderObjective(
+                polished.order,
+                stops,
+                distMatrix,
+                enforceTimeWindows
+            );
+            if (polishedCost + 1e-6 < nextPop[0].cost) {
+                nextPop[0] = { order: polished.order, cost: polishedCost };
+            }
+        }
+
+        population.splice(0, population.length, ...nextPop);
+
+        if (population[0].cost + 1e-6 < globalBest.cost) {
+            globalBest = {
+                order: [...population[0].order],
+                cost: population[0].cost,
+            };
+            history.push(Number(evaluateOrderDistance(globalBest.order, distMatrix).toFixed(2)));
+        }
+    }
+
+    return {
+        order: globalBest.order,
+        iterations,
+        history,
+    };
+};
+
+/**
+ * 5. Elitist Hibrit Karınca Kolonisi Optimizasyonu (Ant Colony Optimization - ACO) — O(G * M * n^2)
  * p_{uv} = (tau_{uv}^alpha * eta_{uv}^beta) / sum(tau_{uw}^alpha * eta_{uw}^beta)
- * Her karınca yalnızca dinamik geçerli aday kümesinden F_k(u) seçim yaptığı için %100 kısıt uyumludur.
+ * PDPTW modunda görünürlük (eta), mesafe ile birlikte Solomon zaman penceresi aciliyetini (slack) içerir.
  */
 const runAntColonyOptimization = (
     stops: PDTSPStop[],
     distMatrix: number[][],
     vehicleCapacity: number,
     greedyDistance: number,
+    enforceTimeWindows = false,
     seed = 424242
 ): { order: number[]; iterations: number; history: number[] } => {
     const rng = createSeededRng(seed);
@@ -527,7 +1023,7 @@ const runAntColonyOptimization = (
     const numAnts = Math.min(22, Math.max(12, n * 2));
     const generations = 28;
     const alpha = 1.0; // Feromon ağırlığı
-    const beta = 2.6; // Görünürlük (1 / mesafe) ağırlığı
+    const beta = 2.6; // Görünürlük ağırlığı
     const evaporation = 0.2; // Buharlaşma katsayısı (rho)
     const qConstant = Math.max(10, greedyDistance);
 
@@ -537,13 +1033,13 @@ const runAntColonyOptimization = (
     );
 
     let globalBestOrder: number[] = [];
-    let globalBestDist = Infinity;
+    let globalBestObj = Infinity;
     const history: number[] = [];
     let iterations = 0;
 
     for (let gen = 0; gen < generations; gen++) {
         let genBestOrder: number[] = [];
-        let genBestDist = Infinity;
+        let genBestObj = Infinity;
 
         for (let ant = 0; ant < numAnts; ant++) {
             iterations++;
@@ -552,6 +1048,7 @@ const runAntColonyOptimization = (
             const tour: number[] = [];
             let currMatrixIdx = 0;
             let currLoad = 0;
+            let currClock = 0;
 
             for (let step = 0; step < n; step++) {
                 const candidates = getFeasibleNextStops(
@@ -570,7 +1067,21 @@ const runAntColonyOptimization = (
                     for (const cand of candidates) {
                         const tau = Math.pow(pheromones[currMatrixIdx][cand + 1], alpha);
                         const dist = Math.max(0.05, distMatrix[currMatrixIdx][cand + 1]);
-                        const eta = Math.pow(1.0 / dist, beta);
+                        let heuristicScore = 1.0 / dist;
+
+                        if (enforceTimeWindows) {
+                            const candStop = stops[cand];
+                            const arrival = currClock + (dist / URBAN_SPEED_KMH) * 60;
+                            const wait = Math.max(0, candStop.earliestMinute - arrival);
+                            const remainingSlack = Math.max(
+                                1.5,
+                                candStop.latestMinute - arrival
+                            );
+                            const urgencyBoost = 1 + 12 / (remainingSlack + wait * 0.5 + 4);
+                            heuristicScore *= urgencyBoost;
+                        }
+
+                        const eta = Math.pow(heuristicScore, beta);
                         const w = tau * eta;
                         weights.push(w);
                         weightSum += w;
@@ -587,6 +1098,13 @@ const runAntColonyOptimization = (
                     }
                 }
 
+                const legDist = distMatrix[currMatrixIdx][chosenStop + 1];
+                const arrivalMin = currClock + (legDist / URBAN_SPEED_KMH) * 60;
+                const serviceStart = enforceTimeWindows
+                    ? Math.max(arrivalMin, stops[chosenStop].earliestMinute)
+                    : arrivalMin;
+                currClock = serviceStart + STOP_DWELL_MINUTES;
+
                 tour.push(chosenStop);
                 visited[chosenStop] = 1;
                 const stopObj = stops[chosenStop];
@@ -597,29 +1115,49 @@ const runAntColonyOptimization = (
                 currMatrixIdx = chosenStop + 1;
             }
 
-            const tourDist = evaluateOrderDistance(tour, distMatrix);
-            if (tourDist < genBestDist) {
-                genBestDist = tourDist;
+            const tourObj = evaluateOrderObjective(
+                tour,
+                stops,
+                distMatrix,
+                enforceTimeWindows
+            );
+            if (tourObj < genBestObj) {
+                genBestObj = tourObj;
                 genBestOrder = tour;
             }
         }
 
-        // Neslin en iyi karıncasına 2-Opt kenar açma cilası uygula
-        const polishedGen = runTwoOptOnlyLocalSearch(
+        // Neslin en iyi karıncasına kısıtlı yerel iyileştirme cilası uygula
+        const polishedGen = enforceTimeWindows
+            ? polishWithFeasibleLocalSearch(
+                  genBestOrder,
+                  stops,
+                  distMatrix,
+                  vehicleCapacity,
+                  true,
+                  2
+              )
+            : runTwoOptOnlyLocalSearch(
+                  genBestOrder,
+                  stops,
+                  distMatrix,
+                  vehicleCapacity,
+                  false,
+                  4
+              );
+        genBestOrder = polishedGen.order;
+        genBestObj = evaluateOrderObjective(
             genBestOrder,
             stops,
             distMatrix,
-            vehicleCapacity,
-            4
+            enforceTimeWindows
         );
-        genBestOrder = polishedGen.order;
-        genBestDist = evaluateOrderDistance(genBestOrder, distMatrix);
         iterations += polishedGen.iterations;
 
-        if (genBestDist + 1e-6 < globalBestDist) {
-            globalBestDist = genBestDist;
+        if (genBestObj + 1e-6 < globalBestObj) {
+            globalBestObj = genBestObj;
             globalBestOrder = [...genBestOrder];
-            history.push(Number(globalBestDist.toFixed(2)));
+            history.push(Number(evaluateOrderDistance(globalBestOrder, distMatrix).toFixed(2)));
         }
 
         // Feromon buharlaşması
@@ -630,17 +1168,17 @@ const runAntColonyOptimization = (
         }
 
         // Nesil en iyisi ve global en iyi (Elitist) feromon takviyesi
-        const depositTour = (order: number[], dist: number, weight: number) => {
-            if (order.length === 0 || dist <= 0) return;
-            const deltaTau = (qConstant / dist) * weight;
+        const depositTour = (order: number[], objCost: number, weight: number) => {
+            if (order.length === 0 || objCost <= 0) return;
+            const deltaTau = (qConstant / objCost) * weight;
             pheromones[0][order[0] + 1] += deltaTau;
             for (let k = 0; k < order.length - 1; k++) {
                 pheromones[order[k] + 1][order[k + 1] + 1] += deltaTau;
             }
         };
 
-        depositTour(genBestOrder, genBestDist, 1.0);
-        depositTour(globalBestOrder, globalBestDist, 2.0);
+        depositTour(genBestOrder, genBestObj, 1.0);
+        depositTour(globalBestOrder, globalBestObj, 2.0);
     }
 
     return { order: globalBestOrder, iterations, history };
@@ -655,6 +1193,7 @@ const formatSolution = (
     driverStart: GeoPoint,
     distMatrix: number[][],
     vehicleCapacity: number,
+    enforceTimeWindows: boolean,
     executionTimeMs: number,
     iterations: number,
     convergenceHistoryKm: number[],
@@ -670,6 +1209,10 @@ const formatSolution = (
     let load = 0;
     let maxLoad = 0;
     let prevMatrixIdx = 0;
+    let currentClock = 0;
+    let onTimeStopCount = 0;
+    let totalLatenessMinutes = 0;
+    let totalWaitingMinutes = 0;
 
     order.forEach((stopIdx, idx) => {
         const stop = stops[stopIdx];
@@ -679,12 +1222,33 @@ const formatSolution = (
         if (load > maxLoad) maxLoad = load;
         prevMatrixIdx = stopIdx + 1;
 
+        const travelMin = (leg / URBAN_SPEED_KMH) * 60;
+        const arrivalMin = currentClock + travelMin;
+        const waitingMin = enforceTimeWindows
+            ? Math.max(0, stop.earliestMinute - arrivalMin)
+            : 0;
+        const serviceStartMin = arrivalMin + waitingMin;
+        const latenessMin = Math.max(0, arrivalMin - stop.latestMinute);
+        const isWithinWindow = latenessMin <= 1e-6;
+
+        if (isWithinWindow) {
+            onTimeStopCount++;
+        }
+        totalWaitingMinutes += waitingMin;
+        totalLatenessMinutes += latenessMin;
+        currentClock = serviceStartMin + STOP_DWELL_MINUTES;
+
         orderedSteps.push({
             stepNumber: idx + 1,
             stop,
             legDistanceKm: Number(leg.toFixed(2)),
             cumulativeDistanceKm: Number(cumulative.toFixed(2)),
             loadAfterStop: load,
+            arrivalMinute: Number(arrivalMin.toFixed(1)),
+            serviceStartMinute: Number(serviceStartMin.toFixed(1)),
+            waitingMinutes: Number(waitingMin.toFixed(1)),
+            latenessMinutes: Number(latenessMin.toFixed(1)),
+            isWithinWindow,
         });
 
         polylineCoordinates.push({
@@ -694,8 +1258,22 @@ const formatSolution = (
     });
 
     const totalDistanceKm = Number(cumulative.toFixed(2));
-    // Şehir içi ortalama 36 km/sa hız + durak başı 1.5 dk yolcu indi-bindi süresi
-    const estimatedMinutes = Math.round((totalDistanceKm / 36) * 60 + order.length * 1.5);
+    const timeWindowPenaltyKm = enforceTimeWindows
+        ? Number(
+              (
+                  totalLatenessMinutes * LATENESS_PENALTY_KM_PER_MIN +
+                  totalWaitingMinutes * WAITING_PENALTY_KM_PER_MIN
+              ).toFixed(2)
+          )
+        : 0;
+    const objectiveCost = Number((totalDistanceKm + timeWindowPenaltyKm).toFixed(2));
+    const estimatedMinutes = Math.round(currentClock);
+
+    const totalStopCount = order.length;
+    const slaCompliancePercent =
+        totalStopCount > 0
+            ? Number(((onTimeStopCount / totalStopCount) * 100).toFixed(1))
+            : 100;
 
     const savedKmVsSeq = Math.max(0, sequentialDistanceKm - totalDistanceKm);
     const improvementVsSequentialPercent =
@@ -717,12 +1295,20 @@ const formatSolution = (
         algorithmName,
         complexity,
         totalDistanceKm,
+        objectiveCost,
         estimatedMinutes,
         executionTimeMs: Number(executionTimeMs.toFixed(2)),
         iterations,
         maxLoadObserved: maxLoad,
         vehicleCapacity,
         isFeasible: isValidPDTSPOrder(order, stops, vehicleCapacity),
+        enforceTimeWindows,
+        onTimeStopCount,
+        totalStopCount,
+        slaCompliancePercent,
+        totalLatenessMinutes: Number(totalLatenessMinutes.toFixed(1)),
+        totalWaitingMinutes: Number(totalWaitingMinutes.toFixed(1)),
+        timeWindowPenaltyKm,
         improvementVsSequentialPercent,
         improvementVsGreedyPercent,
         fuelSavedLiters,
@@ -735,13 +1321,15 @@ const formatSolution = (
 
 /**
  * Verilen sürücü başlangıç noktası ve çoklu yolcu talepleri üzerinde
- * Sıralı (Baseline) + 4 Güncel TSP/PDTSP Algoritmasını koşturup tam karşılaştırma raporu üretir.
+ * Sıralı (Baseline) + 5 Güncel TSP / PDPTW Algoritmasını (Greedy-NN, 2-Opt, SA, OX1 Genetik Algoritma, ACO)
+ * koşturup hem mesafe hem de zaman penceresi (SLA) karşılaştırma raporu üretir.
  */
 export const benchmarkPDTSP = (
     driverStart: LabeledLocation,
     requests: PDTSPRequest[],
     vehicleCapacity = 4,
-    seed = 20261224
+    seed = 20261224,
+    enforceTimeWindows = true
 ): PDTSPBenchmarkReport => {
     const safeCapacity = Math.max(
         1,
@@ -760,6 +1348,7 @@ export const benchmarkPDTSP = (
             driverStart,
             distMatrix,
             safeCapacity,
+            enforceTimeWindows,
             0,
             0,
             [0],
@@ -769,6 +1358,7 @@ export const benchmarkPDTSP = (
         return {
             driverStart,
             vehicleCapacity: safeCapacity,
+            enforceTimeWindows,
             requestCount: 0,
             stopCount: 0,
             baselineSequential: emptyResult,
@@ -795,28 +1385,43 @@ export const benchmarkPDTSP = (
         greedyRun.order,
         stops,
         distMatrix,
-        safeCapacity
+        safeCapacity,
+        enforceTimeWindows
     );
     const tTwoOptMs = nowMs() - tTwoOpt0;
 
-    // 3. Simulated Annealing (Tavlama Benzetimi — Greedy başlangıçtan stokastik kaçış)
+    // 3. Simulated Annealing (Tavlama Benzetimi)
     const tSa0 = nowMs();
     const saRun = runSimulatedAnnealing(
         greedyRun.order,
         stops,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         seed
     );
     const tSaMs = nowMs() - tSa0;
 
-    // 4. Ant Colony Optimization (Karınca Kolonisi)
+    // 4. Genetic Algorithm (OX1 Crossover + Feasible Topological/Capacity Repair)
+    const tGa0 = nowMs();
+    const gaRun = runGeneticAlgorithmPDPTW(
+        greedyRun.order,
+        stops,
+        distMatrix,
+        safeCapacity,
+        enforceTimeWindows,
+        seed + 41
+    );
+    const tGaMs = nowMs() - tGa0;
+
+    // 5. Ant Colony Optimization (Elitist Karınca Kolonisi)
     const tAco0 = nowMs();
     const acoRun = runAntColonyOptimization(
         stops,
         distMatrix,
         safeCapacity,
         greedyDist,
+        enforceTimeWindows,
         seed + 97
     );
     const tAcoMs = nowMs() - tAco0;
@@ -830,6 +1435,7 @@ export const benchmarkPDTSP = (
         driverStart,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         tSeqMs,
         stops.length,
         [Number(seqDist.toFixed(2))],
@@ -846,6 +1452,7 @@ export const benchmarkPDTSP = (
         driverStart,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         tGreedyMs,
         greedyRun.iterations,
         greedyRun.history,
@@ -862,6 +1469,7 @@ export const benchmarkPDTSP = (
         driverStart,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         tGreedyMs + tTwoOptMs,
         greedyRun.iterations + twoOptRun.iterations,
         twoOptRun.history,
@@ -878,9 +1486,27 @@ export const benchmarkPDTSP = (
         driverStart,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         tSaMs,
         saRun.iterations,
         saRun.history,
+        seqDist,
+        greedyDist
+    );
+
+    const gaSolution = formatSolution(
+        'GeneticAlgorithm',
+        'Genetik Algoritma (OX1 + Repair)',
+        'O(G·P·n)',
+        gaRun.order,
+        stops,
+        driverStart,
+        distMatrix,
+        safeCapacity,
+        enforceTimeWindows,
+        tGaMs,
+        gaRun.iterations,
+        gaRun.history,
         seqDist,
         greedyDist
     );
@@ -894,6 +1520,7 @@ export const benchmarkPDTSP = (
         driverStart,
         distMatrix,
         safeCapacity,
+        enforceTimeWindows,
         tAcoMs,
         acoRun.iterations,
         acoRun.history,
@@ -901,14 +1528,26 @@ export const benchmarkPDTSP = (
         greedyDist
     );
 
-    const algorithms = [greedySolution, twoOptSolution, saSolution, acoSolution];
-    const bestSolution = algorithms.reduce((best, curr) =>
-        curr.totalDistanceKm < best.totalDistanceKm ? curr : best
-    );
+    const algorithms = [
+        greedySolution,
+        twoOptSolution,
+        saSolution,
+        gaSolution,
+        acoSolution,
+    ];
+    const bestSolution = algorithms.reduce((best, curr) => {
+        if (enforceTimeWindows) {
+            if (Math.abs(curr.objectiveCost - best.objectiveCost) > 0.01) {
+                return curr.objectiveCost < best.objectiveCost ? curr : best;
+            }
+        }
+        return curr.totalDistanceKm < best.totalDistanceKm ? curr : best;
+    });
 
     return {
         driverStart,
         vehicleCapacity: safeCapacity,
+        enforceTimeWindows,
         requestCount: requests.length,
         stopCount: stops.length,
         baselineSequential,
@@ -929,20 +1568,20 @@ export const computeOptimalCoalitionDistanceKm = (
     const { stops, distMatrix } = buildStopsAndDistanceMatrix(driverStart, requests);
     const safeCap = Math.max(1, vehicleCapacity, ...requests.map((r) => r.seats || 1));
     const greedy = runGreedyNearestNeighbor(stops, distMatrix, safeCap);
-    const twoOpt = polishWithFeasibleLocalSearch(greedy.order, stops, distMatrix, safeCap, 15);
+    const twoOpt = polishWithFeasibleLocalSearch(greedy.order, stops, distMatrix, safeCap, false, 15);
     return evaluateOrderDistance(twoOpt.order, distMatrix);
 };
 
 /**
- * Jüri / Hoca Sunumu için Gerçek Koordinatlı Hazır Çoklu Yolcu Senaryoları
+ * Jüri / Hoca Sunumu için Gerçek Koordinatlı & Zaman Pencereli (PDPTW) Çoklu Yolcu Senaryoları
  */
 export const PRESET_PDTSP_SCENARIOS: PDTSPPresetScenario[] = [
     {
         id: 'istanbul-bogaz',
-        title: 'İstanbul İki Yaka Çapraz Transfer (5 Yolcu / 4 Koltuk)',
+        title: 'İstanbul İki Yaka Çapraz Transfer (5 Yolcu / PDPTW)',
         city: 'İstanbul',
         description:
-            'Kadıköy çıkışlı 4 koltuklu araçla Anadolu ve Avrupa yakasındaki 5 yolcunun kapasite ve öncelik kısıtlarıyla taşınması.',
+            'Kadıköy çıkışlı 4 koltuklu araçla Anadolu ve Avrupa yakasındaki 5 yolcunun kapasite, öncelik ve vapur/mesai zaman pencereleriyle taşınması.',
         vehicleCapacity: 4,
         driverStart: { label: 'Kadıköy Rıhtım (Sürücü)', latitude: 40.9909, longitude: 29.0233 },
         requests: [
@@ -950,45 +1589,105 @@ export const PRESET_PDTSP_SCENARIOS: PDTSPPresetScenario[] = [
                 id: 'ist-1',
                 passengerName: 'Zeynep K.',
                 seats: 1,
-                pickup: { label: 'Acıbadem Metro', latitude: 41.0019, longitude: 29.0419 },
-                dropoff: { label: 'Üsküdar İskele', latitude: 41.0266, longitude: 29.0151 },
+                pickup: {
+                    label: 'Acıbadem Metro',
+                    latitude: 41.0019,
+                    longitude: 29.0419,
+                    earliestMinute: 0,
+                    latestMinute: 16,
+                },
+                dropoff: {
+                    label: 'Üsküdar İskele (Vapur)',
+                    latitude: 41.0266,
+                    longitude: 29.0151,
+                    earliestMinute: 6,
+                    latestMinute: 27,
+                },
             },
             {
                 id: 'ist-2',
                 passengerName: 'Mert A.',
                 seats: 1,
-                pickup: { label: 'Ataşehir Merkez', latitude: 40.9923, longitude: 29.1124 },
-                dropoff: { label: 'Levent Plaza', latitude: 41.0772, longitude: 29.0131 },
+                pickup: {
+                    label: 'Ataşehir Merkez',
+                    latitude: 40.9923,
+                    longitude: 29.1124,
+                    earliestMinute: 5,
+                    latestMinute: 35,
+                },
+                dropoff: {
+                    label: 'Levent Plaza',
+                    latitude: 41.0772,
+                    longitude: 29.0131,
+                    earliestMinute: 24,
+                    latestMinute: 88,
+                },
             },
             {
                 id: 'ist-3',
                 passengerName: 'Elif S.',
                 seats: 1,
-                pickup: { label: 'Altunizade', latitude: 41.0221, longitude: 29.0385 },
-                dropoff: { label: 'Topkapı / Cevizlibağ', latitude: 41.0182, longitude: 28.9189 },
+                pickup: {
+                    label: 'Altunizade',
+                    latitude: 41.0221,
+                    longitude: 29.0385,
+                    earliestMinute: 4,
+                    latestMinute: 34,
+                },
+                dropoff: {
+                    label: 'Topkapı / Cevizlibağ',
+                    latitude: 41.0182,
+                    longitude: 28.9189,
+                    earliestMinute: 20,
+                    latestMinute: 108,
+                },
             },
             {
                 id: 'ist-4',
                 passengerName: 'Burak T.',
                 seats: 1,
-                pickup: { label: 'Beşiktaş Meydan', latitude: 41.0420, longitude: 29.0067 },
-                dropoff: { label: 'İTÜ Ayazağa', latitude: 41.1055, longitude: 29.0254 },
+                pickup: {
+                    label: 'Beşiktaş Meydan',
+                    latitude: 41.042,
+                    longitude: 29.0067,
+                    earliestMinute: 15,
+                    latestMinute: 60,
+                },
+                dropoff: {
+                    label: 'İTÜ Ayazağa',
+                    latitude: 41.1055,
+                    longitude: 29.0254,
+                    earliestMinute: 32,
+                    latestMinute: 98,
+                },
             },
             {
                 id: 'ist-5',
                 passengerName: 'Selin H.',
                 seats: 1,
-                pickup: { label: 'Şişli / Mecidiyeköy', latitude: 41.0669, longitude: 28.9956 },
-                dropoff: { label: 'Maslak Teknokent', latitude: 41.1112, longitude: 29.0211 },
+                pickup: {
+                    label: 'Şişli / Mecidiyeköy',
+                    latitude: 41.0669,
+                    longitude: 28.9956,
+                    earliestMinute: 18,
+                    latestMinute: 68,
+                },
+                dropoff: {
+                    label: 'Maslak Teknokent',
+                    latitude: 41.1112,
+                    longitude: 29.0211,
+                    earliestMinute: 34,
+                    latestMinute: 105,
+                },
             },
         ],
     },
     {
         id: 'ankara-teknokent',
-        title: 'Ankara Üniversite & Teknokent Ringi (5 Yolcu / 4 Koltuk Kısıtı!)',
+        title: 'Ankara Üniversite & Teknokent Ringi (5 Yolcu / 4 Koltuk + Sınav SLA)',
         city: 'Ankara',
         description:
-            '4 koltuklu Sedan araçla 5 yolcu taşınır: algoritma kapasite aşımını önlemek için ara yolcuyu indirip 5. yolcuyu alır.',
+            '4 koltuklu araçla 5 yolcu taşınır: AŞTİ otobüs ve ODTÜ sınav teslim pencerelerini kaçırmamak için algoritma kapasite ve zaman pencerelerini birlikte çözer.',
         vehicleCapacity: 4,
         driverStart: { label: 'Kızılay Meydan (Sürücü)', latitude: 39.9208, longitude: 32.8541 },
         requests: [
@@ -996,45 +1695,105 @@ export const PRESET_PDTSP_SCENARIOS: PDTSPPresetScenario[] = [
                 id: 'ank-1',
                 passengerName: 'Ahmet Y.',
                 seats: 1,
-                pickup: { label: 'Sıhhiye', latitude: 39.9282, longitude: 32.8551 },
-                dropoff: { label: 'Söğütözü AŞTİ', latitude: 39.9175, longitude: 32.8132 },
+                pickup: {
+                    label: 'Sıhhiye',
+                    latitude: 39.9282,
+                    longitude: 32.8551,
+                    earliestMinute: 0,
+                    latestMinute: 12,
+                },
+                dropoff: {
+                    label: 'Söğütözü AŞTİ (Terminal)',
+                    latitude: 39.9175,
+                    longitude: 32.8132,
+                    earliestMinute: 8,
+                    latestMinute: 25,
+                },
             },
             {
                 id: 'ank-2',
                 passengerName: 'Selin D.',
                 seats: 1,
-                pickup: { label: 'Bahçelievler 7. Cadde', latitude: 39.9231, longitude: 32.8256 },
-                dropoff: { label: 'ODTÜ Kampüs', latitude: 39.8915, longitude: 32.7847 },
+                pickup: {
+                    label: 'Bahçelievler 7. Cadde',
+                    latitude: 39.9231,
+                    longitude: 32.8256,
+                    earliestMinute: 4,
+                    latestMinute: 24,
+                },
+                dropoff: {
+                    label: 'ODTÜ Kampüs (Sınav)',
+                    latitude: 39.8915,
+                    longitude: 32.7847,
+                    earliestMinute: 14,
+                    latestMinute: 44,
+                },
             },
             {
                 id: 'ank-3',
                 passengerName: 'Emre Ç.',
                 seats: 1,
-                pickup: { label: 'Ayrancı', latitude: 39.9035, longitude: 32.8588 },
-                dropoff: { label: 'Bilkent Üniversitesi', latitude: 39.8687, longitude: 32.7487 },
+                pickup: {
+                    label: 'Ayrancı',
+                    latitude: 39.9035,
+                    longitude: 32.8588,
+                    earliestMinute: 2,
+                    latestMinute: 24,
+                },
+                dropoff: {
+                    label: 'Bilkent Üniversitesi',
+                    latitude: 39.8687,
+                    longitude: 32.7487,
+                    earliestMinute: 20,
+                    latestMinute: 58,
+                },
             },
             {
                 id: 'ank-4',
                 passengerName: 'Derya B.',
                 seats: 1,
-                pickup: { label: 'Emek Metro', latitude: 39.9205, longitude: 32.8180 },
-                dropoff: { label: 'ODTÜ Teknokent', latitude: 39.8962, longitude: 32.7764 },
+                pickup: {
+                    label: 'Emek Metro',
+                    latitude: 39.9205,
+                    longitude: 32.818,
+                    earliestMinute: 5,
+                    latestMinute: 26,
+                },
+                dropoff: {
+                    label: 'ODTÜ Teknokent',
+                    latitude: 39.8962,
+                    longitude: 32.7764,
+                    earliestMinute: 16,
+                    latestMinute: 46,
+                },
             },
             {
                 id: 'ank-5',
                 passengerName: 'Caner Ö.',
                 seats: 1,
-                pickup: { label: 'Çukurambar', latitude: 39.9046, longitude: 32.8058 },
-                dropoff: { label: 'Hacettepe Beytepe', latitude: 39.8672, longitude: 32.7344 },
+                pickup: {
+                    label: 'Çukurambar',
+                    latitude: 39.9046,
+                    longitude: 32.8058,
+                    earliestMinute: 10,
+                    latestMinute: 36,
+                },
+                dropoff: {
+                    label: 'Hacettepe Beytepe',
+                    latitude: 39.8672,
+                    longitude: 32.7344,
+                    earliestMinute: 22,
+                    latestMinute: 62,
+                },
             },
         ],
     },
     {
         id: 'izmir-korfez',
-        title: 'İzmir Körfez Paylaşımlı Ulaşım (4 Yolcu / 8 Durak)',
+        title: 'İzmir Körfez Paylaşımlı Ulaşım (4 Yolcu / 8 Durak PDPTW)',
         city: 'İzmir',
         description:
-            'Konak çıkışlı sürücünün Alsancak, Bayraklı, Bornova ve Karşıyaka hattındaki 4 yolcuyu optimum sırayla dağıtması.',
+            'Konak çıkışlı sürücünün Alsancak, Bayraklı Adliye, Ege Üniversitesi ve Karşıyaka hattındaki 4 yolcuyu duruşma/ders pencerelerine uygun dağıtması.',
         vehicleCapacity: 4,
         driverStart: { label: 'Konak Meydan (Sürücü)', latitude: 38.4189, longitude: 27.1287 },
         requests: [
@@ -1042,29 +1801,77 @@ export const PRESET_PDTSP_SCENARIOS: PDTSPPresetScenario[] = [
                 id: 'izm-1',
                 passengerName: 'Deniz P.',
                 seats: 1,
-                pickup: { label: 'Alsancak Gar', latitude: 38.4388, longitude: 27.1477 },
-                dropoff: { label: 'Ege Üniversitesi Bornova', latitude: 38.4578, longitude: 27.2223 },
+                pickup: {
+                    label: 'Alsancak Gar',
+                    latitude: 38.4388,
+                    longitude: 27.1477,
+                    earliestMinute: 0,
+                    latestMinute: 14,
+                },
+                dropoff: {
+                    label: 'Ege Üniversitesi Bornova',
+                    latitude: 38.4578,
+                    longitude: 27.2223,
+                    earliestMinute: 12,
+                    latestMinute: 38,
+                },
             },
             {
                 id: 'izm-2',
                 passengerName: 'Kaan M.',
                 seats: 1,
-                pickup: { label: 'Bayraklı Adliye', latitude: 38.4519, longitude: 27.1764 },
-                dropoff: { label: 'Karşıyaka İskele', latitude: 38.4552, longitude: 27.1205 },
+                pickup: {
+                    label: 'Bayraklı Adliye',
+                    latitude: 38.4519,
+                    longitude: 27.1764,
+                    earliestMinute: 5,
+                    latestMinute: 26,
+                },
+                dropoff: {
+                    label: 'Karşıyaka İskele',
+                    latitude: 38.4552,
+                    longitude: 27.1205,
+                    earliestMinute: 18,
+                    latestMinute: 56,
+                },
             },
             {
                 id: 'izm-3',
                 passengerName: 'Melis V.',
                 seats: 1,
-                pickup: { label: 'Halkapınar Aktarma', latitude: 38.4337, longitude: 27.1695 },
-                dropoff: { label: 'Çiğli İAOSB', latitude: 38.4931, longitude: 27.0432 },
+                pickup: {
+                    label: 'Halkapınar Aktarma',
+                    latitude: 38.4337,
+                    longitude: 27.1695,
+                    earliestMinute: 3,
+                    latestMinute: 22,
+                },
+                dropoff: {
+                    label: 'Çiğli İAOSB',
+                    latitude: 38.4931,
+                    longitude: 27.0432,
+                    earliestMinute: 24,
+                    latestMinute: 80,
+                },
             },
             {
                 id: 'izm-4',
                 passengerName: 'Oğuzhan R.',
                 seats: 1,
-                pickup: { label: 'Bornova Merkez', latitude: 38.4651, longitude: 27.2186 },
-                dropoff: { label: 'Mavişehir', latitude: 38.4748, longitude: 27.0752 },
+                pickup: {
+                    label: 'Bornova Merkez',
+                    latitude: 38.4651,
+                    longitude: 27.2186,
+                    earliestMinute: 10,
+                    latestMinute: 36,
+                },
+                dropoff: {
+                    label: 'Mavişehir',
+                    latitude: 38.4748,
+                    longitude: 27.0752,
+                    earliestMinute: 24,
+                    latestMinute: 76,
+                },
             },
         ],
     },

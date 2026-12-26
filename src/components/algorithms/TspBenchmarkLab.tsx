@@ -26,9 +26,10 @@ export default function TspBenchmarkLab({
         PRESET_PDTSP_SCENARIOS[0].id
     );
     const [capacityOverride, setCapacityOverride] = useState<number>(4);
+    const [enforceTimeWindows, setEnforceTimeWindows] = useState<boolean>(true);
     const [seed, setSeed] = useState<number>(20261224);
     const [selectedAlgorithmId, setSelectedAlgorithmId] =
-        useState<PDTSPAlgorithmId>('ACO');
+        useState<PDTSPAlgorithmId>('GeneticAlgorithm');
     const [showBaselinePolyline, setShowBaselinePolyline] = useState<boolean>(true);
     const [showOptimalPolyline, setShowOptimalPolyline] = useState<boolean>(true);
     const [showAllSteps, setShowAllSteps] = useState<boolean>(false);
@@ -82,7 +83,8 @@ export default function TspBenchmarkLab({
                 id: 'live-rides',
                 title: `Canlı Sürüş Talepleri (${liveRequests.length} Yolcu)`,
                 city: 'Canlı',
-                description: 'Firestore üzerindeki aktif anlık çağrıların gerçek zamanlı PDTSP optimizasyonu.',
+                description:
+                    'Firestore üzerindeki aktif anlık çağrıların gerçek zamanlı PDPTW optimizasyonu.',
                 vehicleCapacity: capacityOverride,
                 driverStart: start,
                 requests: liveRequests,
@@ -100,9 +102,10 @@ export default function TspBenchmarkLab({
                 activeScenario.driverStart,
                 activeScenario.requests,
                 capacityOverride,
-                seed
+                seed,
+                enforceTimeWindows
             ),
-        [activeScenario, capacityOverride, seed]
+        [activeScenario, capacityOverride, seed, enforceTimeWindows]
     );
 
     const shapleyReport = useMemo(
@@ -159,9 +162,9 @@ export default function TspBenchmarkLab({
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
             <View style={styles.titleHeader}>
                 <View style={{ flex: 1 }}>
-                    <Text style={styles.sectionTitle}>⚡ Kısıtlı TSP & Oyun Teorisi Lab</Text>
+                    <Text style={styles.sectionTitle}>⚡ PDPTW & Oyun Teorisi Lab</Text>
                     <Text style={styles.sectionSubtitle}>
-                        Önce-Al-Sonra-Bırak (Precedence) + Koltuk Kapasitesi Kısıtlı Çoklu Rota Optimizasyonu
+                        Öncelik + Koltuk Kapasitesi + Zaman Penceresi (SLA) Kısıtlı 5 Algoritmalı Optimizasyon
                     </Text>
                 </View>
                 <TouchableOpacity
@@ -224,7 +227,7 @@ export default function TspBenchmarkLab({
                 )}
             </ScrollView>
 
-            {/* Senaryo Açıklaması & Canlı Kapasite Kısıtı Kontrolü */}
+            {/* Senaryo Açıklaması, Canlı Kapasite & Zaman Penceresi (PDPTW) Kontrolü */}
             <View style={styles.card}>
                 <Text style={styles.scenarioTitle}>{activeScenario.title}</Text>
                 <Text style={styles.scenarioDesc}>{activeScenario.description}</Text>
@@ -252,6 +255,38 @@ export default function TspBenchmarkLab({
                             </TouchableOpacity>
                         ))}
                     </View>
+                </View>
+
+                <View style={styles.twToggleRow}>
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={styles.capacityLabel}>⏱️ Zaman Penceresi Kısıtı (PDPTW):</Text>
+                        <Text style={styles.twHintText}>
+                            {enforceTimeWindows
+                                ? 'Aktif: Mesafe + SLA gecikme cezası birlikte minimize edilir'
+                                : 'Pasif: Yalnızca saf rota mesafesi (km) minimize edilir'}
+                        </Text>
+                    </View>
+                    <TouchableOpacity
+                        style={[
+                            styles.twSwitchBtn,
+                            enforceTimeWindows
+                                ? styles.twSwitchBtnActive
+                                : styles.twSwitchBtnInactive,
+                        ]}
+                        onPress={() => setEnforceTimeWindows((prev) => !prev)}
+                        activeOpacity={0.85}
+                    >
+                        <Text
+                            style={[
+                                styles.twSwitchBtnText,
+                                enforceTimeWindows
+                                    ? styles.twSwitchTextActive
+                                    : styles.twSwitchTextInactive,
+                            ]}
+                        >
+                            {enforceTimeWindows ? '✓ AÇIK (SLA)' : '○ KAPALI'}
+                        </Text>
+                    </TouchableOpacity>
                 </View>
             </View>
 
@@ -285,7 +320,7 @@ export default function TspBenchmarkLab({
 
                 <View style={styles.mapContainer}>
                     <MapView
-                        key={`${activeScenario.id}-${capacityOverride}`}
+                        key={`${activeScenario.id}-${capacityOverride}-${enforceTimeWindows ? 'tw1' : 'tw0'}`}
                         style={styles.map}
                         initialRegion={mapRegion}
                     >
@@ -330,15 +365,17 @@ export default function TspBenchmarkLab({
                                         longitude: step.stop.longitude,
                                     }}
                                     title={`#${step.stepNumber} ${isPickup ? 'YOLCU AL' : 'YOLCU BIRAK'}: ${step.stop.passengerName}`}
-                                    description={`${step.stop.label} • Araç Doluluğu: ${step.loadAfterStop}/${capacityOverride}`}
+                                    description={`${step.stop.label} • Varış: ${step.arrivalMinute} dk (SLA: ${step.stop.earliestMinute}-${step.stop.latestMinute} dk) • Koltuk: ${step.loadAfterStop}/${capacityOverride}`}
                                 >
                                     <View
                                         style={[
                                             styles.stopMarker,
                                             {
-                                                backgroundColor: isPickup
-                                                    ? '#2E7D32'
-                                                    : '#0277BD',
+                                                backgroundColor: !step.isWithinWindow
+                                                    ? '#EF5350'
+                                                    : isPickup
+                                                      ? '#2E7D32'
+                                                      : '#0277BD',
                                             },
                                         ]}
                                     >
@@ -358,6 +395,19 @@ export default function TspBenchmarkLab({
                             -%{displayedSolution.improvementVsSequentialPercent}
                         </Text>
                         <Text style={styles.ecoLabel}>Mesafe Kazancı</Text>
+                    </View>
+                    <View style={styles.ecoItem}>
+                        <Text
+                            style={[
+                                styles.ecoValue,
+                                displayedSolution.slaCompliancePercent < 100 && {
+                                    color: '#FFB74D',
+                                },
+                            ]}
+                        >
+                            %{displayedSolution.slaCompliancePercent}
+                        </Text>
+                        <Text style={styles.ecoLabel}>SLA Zamanında</Text>
                     </View>
                     <View style={styles.ecoItem}>
                         <Text style={styles.ecoValue}>
@@ -380,23 +430,31 @@ export default function TspBenchmarkLab({
                 </View>
             </View>
 
-            {/* 4 Algoritma Karşılaştırma Tablosu */}
-            <Text style={styles.subHeader}>📊 Algoritma Performans Kıyaslaması (Haritada Görmek İçin Seçin)</Text>
+            {/* 5 Algoritma Karşılaştırma Tablosu */}
+            <Text style={styles.subHeader}>
+                📊 5 Algoritma Performans & SLA Kıyaslaması (Haritada Görmek İçin Seçin)
+            </Text>
 
             <View style={styles.baselineBanner}>
                 <Text style={styles.baselineText}>
-                    Taban Çizgisi (Optimizasyonsuz Sıralı Sürüş):{' '}
+                    Taban Çizgisi (Optimizasyonsuz Sıralı):{' '}
                     <Text style={{ color: '#EF5350', fontWeight: 'bold' }}>
                         {report.baselineSequential.totalDistanceKm} km
                     </Text>{' '}
-                    ({report.baselineSequential.estimatedMinutes} dk)
+                    ({report.baselineSequential.estimatedMinutes} dk) • SLA Uyum:{' '}
+                    <Text style={{ color: '#FFB74D', fontWeight: 'bold' }}>
+                        %{report.baselineSequential.slaCompliancePercent}
+                    </Text>{' '}
+                    (+{report.baselineSequential.totalLatenessMinutes} dk gecikme)
                 </Text>
             </View>
 
             {report.algorithms.map((alg) => {
                 const isSelected = displayedSolution.algorithmId === alg.algorithmId;
-                const isBest =
-                    Math.abs(alg.totalDistanceKm - report.bestSolution.totalDistanceKm) < 0.01;
+                const isBest = enforceTimeWindows
+                    ? Math.abs(alg.objectiveCost - report.bestSolution.objectiveCost) < 0.05
+                    : Math.abs(alg.totalDistanceKm - report.bestSolution.totalDistanceKm) < 0.01;
+                const isGa = alg.algorithmId === 'GeneticAlgorithm';
 
                 return (
                     <TouchableOpacity
@@ -409,9 +467,21 @@ export default function TspBenchmarkLab({
                         activeOpacity={0.85}
                     >
                         <View style={styles.algTopRow}>
-                            <View style={{ flex: 1 }}>
-                                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <View style={{ flex: 1, paddingRight: 8 }}>
+                                <View
+                                    style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        flexWrap: 'wrap',
+                                        gap: 6,
+                                    }}
+                                >
                                     <Text style={styles.algName}>{alg.algorithmName}</Text>
+                                    {isGa && (
+                                        <View style={styles.gaBadge}>
+                                            <Text style={styles.gaBadgeText}>🧬 OX1</Text>
+                                        </View>
+                                    )}
                                     {isBest && (
                                         <View style={styles.bestBadge}>
                                             <Text style={styles.bestBadgeText}>🏆 EN İYİ</Text>
@@ -419,8 +489,9 @@ export default function TspBenchmarkLab({
                                     )}
                                 </View>
                                 <Text style={styles.algComplexity}>
-                                    Karmaşıklık: {alg.complexity} • {alg.iterations} iterasyon •{' '}
+                                    {alg.complexity} • {alg.iterations} iterasyon •{' '}
                                     {alg.executionTimeMs} ms
+                                    {enforceTimeWindows ? ` • Amaç J=${alg.objectiveCost}` : ''}
                                 </Text>
                             </View>
                             <View style={{ alignItems: 'flex-end' }}>
@@ -434,19 +505,30 @@ export default function TspBenchmarkLab({
                         <View style={styles.algFooterRow}>
                             <Text style={styles.algConstraintOk}>
                                 {alg.isFeasible
-                                    ? `✓ Öncelik & Kapasite Uygun (Maks ${alg.maxLoadObserved}/${alg.vehicleCapacity})`
+                                    ? `✓ Kısıt Uygun (${alg.maxLoadObserved}/${alg.vehicleCapacity} Koltuk)`
                                     : '✕ Kısıt İhlali'}
                             </Text>
-                            <Text style={styles.algEta}>~{alg.estimatedMinutes} dk</Text>
+                            <Text
+                                style={[
+                                    styles.algSlaText,
+                                    alg.totalLatenessMinutes > 0
+                                        ? styles.algSlaWarnText
+                                        : styles.algSlaPerfectText,
+                                ]}
+                            >
+                                {alg.totalLatenessMinutes > 0
+                                    ? `⏱ SLA %${alg.slaCompliancePercent} (+${alg.totalLatenessMinutes} dk gecikme)`
+                                    : `⏱ SLA %100 (${alg.onTimeStopCount}/${alg.totalStopCount} Zamanında)`}
+                            </Text>
                         </View>
                     </TouchableOpacity>
                 );
             })}
 
-            {/* Adım Adım Optimum Ziyaret Sırası & Koltuk Doluluk Takibi */}
+            {/* Adım Adım Optimum Ziyaret Sırası, Zaman Penceresi & Koltuk Doluluk Takibi */}
             <View style={styles.card}>
                 <Text style={styles.cardTitle}>
-                    🧭 {displayedSolution.algorithmName} — Durak & Koltuk Çizelgesi
+                    🧭 {displayedSolution.algorithmName} — Zaman Penceresi & Koltuk Çizelgesi
                 </Text>
                 {visibleSteps.map((step) => {
                     const isPickup = step.stop.type === 'pickup';
@@ -455,7 +537,13 @@ export default function TspBenchmarkLab({
                             <View
                                 style={[
                                     styles.stepBadge,
-                                    { backgroundColor: isPickup ? '#2E7D32' : '#0277BD' },
+                                    {
+                                        backgroundColor: !step.isWithinWindow
+                                            ? '#EF5350'
+                                            : isPickup
+                                              ? '#2E7D32'
+                                              : '#0277BD',
+                                    },
                                 ]}
                             >
                                 <Text style={styles.stepBadgeText}>{step.stepNumber}</Text>
@@ -467,6 +555,27 @@ export default function TspBenchmarkLab({
                                 <Text style={styles.stepSubText}>
                                     {step.stop.label} (+{step.legDistanceKm} km)
                                 </Text>
+                                <View style={styles.stepTimeRow}>
+                                    <Text style={styles.stepTimeWindowText}>
+                                        🕒 Varış: {step.arrivalMinute} dk • Pencere: [
+                                        {step.stop.earliestMinute}–{step.stop.latestMinute} dk]
+                                        {step.waitingMinutes > 0
+                                            ? ` (${step.waitingMinutes} dk bekleme)`
+                                            : ''}
+                                    </Text>
+                                    <Text
+                                        style={[
+                                            styles.stepSlaChip,
+                                            step.isWithinWindow
+                                                ? styles.stepSlaOk
+                                                : styles.stepSlaLate,
+                                        ]}
+                                    >
+                                        {step.isWithinWindow
+                                            ? '✓ Zamanında'
+                                            : `⚠ +${step.latenessMinutes} dk`}
+                                    </Text>
+                                </View>
                             </View>
                             <View style={styles.loadPill}>
                                 <Text style={styles.loadPillText}>
@@ -668,6 +777,44 @@ const styles = StyleSheet.create({
     activeCapPillText: {
         color: '#FF9800',
     },
+    twToggleRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginTop: 12,
+        paddingTop: 10,
+        borderTopWidth: 1,
+        borderTopColor: '#2E2E2E',
+    },
+    twHintText: {
+        color: '#8E8E8E',
+        fontSize: 11,
+        marginTop: 2,
+    },
+    twSwitchBtn: {
+        paddingHorizontal: 12,
+        paddingVertical: 7,
+        borderRadius: 10,
+        borderWidth: 1,
+    },
+    twSwitchBtnActive: {
+        backgroundColor: 'rgba(0, 230, 118, 0.16)',
+        borderColor: '#00E676',
+    },
+    twSwitchBtnInactive: {
+        backgroundColor: '#2A2A2A',
+        borderColor: '#444444',
+    },
+    twSwitchBtnText: {
+        fontSize: 12,
+        fontWeight: 'bold',
+    },
+    twSwitchTextActive: {
+        color: '#00E676',
+    },
+    twSwitchTextInactive: {
+        color: '#9E9E9E',
+    },
     mapCard: {
         backgroundColor: '#1E1E1E',
         borderRadius: 16,
@@ -749,7 +896,7 @@ const styles = StyleSheet.create({
         flexDirection: 'row',
         backgroundColor: '#161F18',
         paddingVertical: 10,
-        paddingHorizontal: 8,
+        paddingHorizontal: 6,
         borderTopWidth: 1,
         borderTopColor: 'rgba(76, 175, 80, 0.25)',
     },
@@ -760,11 +907,11 @@ const styles = StyleSheet.create({
     ecoValue: {
         color: '#00E676',
         fontWeight: 'bold',
-        fontSize: 14,
+        fontSize: 13,
     },
     ecoLabel: {
         color: '#9E9E9E',
-        fontSize: 10,
+        fontSize: 9.5,
         marginTop: 2,
     },
     subHeader: {
@@ -785,6 +932,7 @@ const styles = StyleSheet.create({
     baselineText: {
         color: '#CCCCCC',
         fontSize: 12,
+        lineHeight: 18,
     },
     algCard: {
         backgroundColor: '#1E1E1E',
@@ -806,6 +954,19 @@ const styles = StyleSheet.create({
     algName: {
         color: '#FFFFFF',
         fontSize: 15,
+        fontWeight: 'bold',
+    },
+    gaBadge: {
+        backgroundColor: 'rgba(156, 39, 176, 0.22)',
+        borderWidth: 1,
+        borderColor: '#CE93D8',
+        borderRadius: 6,
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+    },
+    gaBadgeText: {
+        color: '#E1BEE7',
+        fontSize: 10,
         fontWeight: 'bold',
     },
     bestBadge: {
@@ -840,6 +1001,9 @@ const styles = StyleSheet.create({
     algFooterRow: {
         flexDirection: 'row',
         justifyContent: 'space-between',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: 6,
         marginTop: 10,
         paddingTop: 8,
         borderTopWidth: 1,
@@ -850,9 +1014,15 @@ const styles = StyleSheet.create({
         fontSize: 11,
         fontWeight: '600',
     },
-    algEta: {
-        color: '#AAAAAA',
+    algSlaText: {
         fontSize: 11,
+        fontWeight: 'bold',
+    },
+    algSlaPerfectText: {
+        color: '#00E676',
+    },
+    algSlaWarnText: {
+        color: '#FFB74D',
     },
     cardTitle: {
         color: '#FFFFFF',
@@ -863,7 +1033,7 @@ const styles = StyleSheet.create({
     stepRow: {
         flexDirection: 'row',
         alignItems: 'center',
-        paddingVertical: 8,
+        paddingVertical: 9,
         borderBottomWidth: 1,
         borderBottomColor: '#2A2A2A',
     },
@@ -888,6 +1058,32 @@ const styles = StyleSheet.create({
         color: '#9E9E9E',
         fontSize: 11,
         marginTop: 1,
+    },
+    stepTimeRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: 6,
+        marginTop: 4,
+    },
+    stepTimeWindowText: {
+        color: '#B0BEC5',
+        fontSize: 10.5,
+    },
+    stepSlaChip: {
+        fontSize: 10,
+        fontWeight: 'bold',
+        paddingHorizontal: 6,
+        paddingVertical: 1.5,
+        borderRadius: 5,
+    },
+    stepSlaOk: {
+        color: '#00E676',
+        backgroundColor: 'rgba(0, 230, 118, 0.12)',
+    },
+    stepSlaLate: {
+        color: '#FF8A80',
+        backgroundColor: 'rgba(239, 83, 80, 0.16)',
     },
     loadPill: {
         backgroundColor: '#2C2C2C',
