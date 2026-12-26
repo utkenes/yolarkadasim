@@ -31,6 +31,11 @@ import {
     solveOptimalDriverMatching,
 } from '../algorithms';
 import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
+import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
+import {
+    interpolateAlongPolyline,
+    useRoadGeometry,
+} from '../services/roadGeometryService';
 
 import * as Location from 'expo-location';
 import MapView, { Marker, Polyline } from 'react-native-maps';
@@ -92,6 +97,9 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [demoFleetEnabled, setDemoFleetEnabled] = useState(false);
     const [matchingSummary, setMatchingSummary] = useState<string | null>(null);
     const [currentInstantRide, setCurrentInstantRide] = useState<any>(null);
+    const [chatTarget, setChatTarget] = useState<ChatContextTarget | null>(null);
+    const [approachSimRunning, setApproachSimRunning] = useState(false);
+    const [approachProgress, setApproachProgress] = useState(0);
 
     useEffect(() => {
         const user = auth.currentUser;
@@ -496,6 +504,71 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         const vType = selectedMapDriver?.vehicleType || 'Sedan';
         return calculateUrbanRideFareTL(baseCoord, resolvedDestinationCoord, vType);
     }, [baseCoord, resolvedDestinationCoord, selectedMapDriver]);
+
+    const passengerDestWaypoints = useMemo(
+        () => (mapDestinationCoord ? [baseCoord, mapDestinationCoord] : []),
+        [baseCoord, mapDestinationCoord]
+    );
+
+    const matchedDriverForApproach = useMemo(() => {
+        if (selectedMapDriver) {
+            return {
+                latitude: selectedMapDriver.latitude,
+                longitude: selectedMapDriver.longitude,
+            };
+        }
+        if (currentInstantRide) {
+            const liveDrv = displayedMapDrivers.find(
+                (d) => d.driverId === currentInstantRide.driverId
+            );
+            if (liveDrv) {
+                return { latitude: liveDrv.latitude, longitude: liveDrv.longitude };
+            }
+            return {
+                latitude: baseCoord.latitude + 0.011,
+                longitude: baseCoord.longitude + 0.009,
+            };
+        }
+        return null;
+    }, [selectedMapDriver, currentInstantRide, displayedMapDrivers, baseCoord]);
+
+    const driverToPassengerWaypoints = useMemo(
+        () => (matchedDriverForApproach ? [matchedDriverForApproach, baseCoord] : []),
+        [matchedDriverForApproach, baseCoord]
+    );
+
+    const passengerDestGeometry = useRoadGeometry(
+        passengerDestWaypoints,
+        activeTab === 'Harita' && passengerDestWaypoints.length >= 2
+    );
+    const driverApproachGeometry = useRoadGeometry(
+        driverToPassengerWaypoints,
+        activeTab === 'Harita' && driverToPassengerWaypoints.length >= 2
+    );
+
+    useEffect(() => {
+        setApproachSimRunning(false);
+        setApproachProgress(0);
+    }, [selectedMapDriver?.driverId, currentInstantRide?.id]);
+
+    useEffect(() => {
+        if (!approachSimRunning) return;
+        const timer = setInterval(() => {
+            setApproachProgress((prev) => {
+                if (prev >= 1) {
+                    setApproachSimRunning(false);
+                    return 1;
+                }
+                return Math.min(1, prev + 0.05);
+            });
+        }, 420);
+        return () => clearInterval(timer);
+    }, [approachSimRunning]);
+
+    const liveApproachState = useMemo(
+        () => interpolateAlongPolyline(driverApproachGeometry.coordinates, approachProgress),
+        [driverApproachGeometry.coordinates, approachProgress]
+    );
 
     const handleSmartHungarianMatch = () => {
         if (displayedMapDrivers.length === 0) {
@@ -942,6 +1015,35 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
 
                         <Text style={styles.tripTime}>📅 {res.tripInfo?.date} - 🕒 {res.tripInfo?.time} | ₺ {res.tripInfo?.price}</Text>
 
+                        {(res.status === 'Bekliyor' || res.status === 'Onaylandı') &&
+                            liveTripStatus !== 'İptal Edildi' && (
+                                <TouchableOpacity
+                                    style={{
+                                        marginTop: 12,
+                                        paddingVertical: 10,
+                                        borderRadius: 10,
+                                        backgroundColor: 'rgba(30, 136, 229, 0.16)',
+                                        borderWidth: 1,
+                                        borderColor: '#42A5F5',
+                                        alignItems: 'center',
+                                    }}
+                                    activeOpacity={0.8}
+                                    onPress={() =>
+                                        setChatTarget({
+                                            channelId: `res_${res.id}`,
+                                            title: `${res.tripInfo?.origin} ➔ ${res.tripInfo?.destination} (${res.tripInfo?.date || ''})`,
+                                            peerName: 'Sefer Sürücüsü',
+                                            currentUserRole: 'passenger',
+                                            currentUserName: userData?.fullName || 'Yolcu',
+                                        })
+                                    }
+                                >
+                                    <Text style={{ color: '#64B5F6', fontWeight: 'bold', fontSize: 13 }}>
+                                        💬 Sürücüyle Canlı Mesajlaş
+                                    </Text>
+                                </TouchableOpacity>
+                            )}
+
                         {/* Canlı sefer durumu "Tamamlandı" ise ve rezervasyon Onaylandı ise değerlendirme butonu göster */}
                         {res.status === 'Onaylandı' && liveTripStatus === 'Tamamlandı' && !res.isReviewed && (
                             <TouchableOpacity
@@ -1040,11 +1142,11 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         </Marker>
                     )}
 
-                    {/* Seçilen Hedef Noktası ve Yolcu -> Hedef Polyline */}
-                    {mapDestinationCoord && (
+                    {/* Seçilen Hedef Noktası ve Yolcu -> Hedef OSRM Polyline */}
+                    {mapDestinationCoord && passengerDestGeometry.coordinates.length >= 2 && (
                         <>
                             <Polyline
-                                coordinates={[baseCoord, mapDestinationCoord]}
+                                coordinates={passengerDestGeometry.coordinates}
                                 strokeColor="#FF9800"
                                 strokeWidth={3.5}
                                 lineDashPattern={[8, 5]}
@@ -1059,23 +1161,39 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         </>
                     )}
 
-                    {/* Eşleşen Sürücü -> Yolcu Erişim Polyline */}
-                    {selectedMapDriver && (
+                    {/* Eşleşen Sürücü -> Yolcu OSRM Erişim Polyline & Canlı Yaklaşan Araç */}
+                    {driverApproachGeometry.coordinates.length >= 2 && (
                         <Polyline
-                            coordinates={[
-                                {
-                                    latitude: selectedMapDriver.latitude,
-                                    longitude: selectedMapDriver.longitude,
-                                },
-                                baseCoord,
-                            ]}
+                            coordinates={
+                                approachProgress > 0 &&
+                                liveApproachState.remainingCoordinates.length >= 2
+                                    ? liveApproachState.remainingCoordinates
+                                    : driverApproachGeometry.coordinates
+                            }
                             strokeColor="#00E676"
-                            strokeWidth={4}
+                            strokeWidth={4.5}
                         />
+                    )}
+
+                    {approachProgress > 0 && (
+                        <Marker
+                            coordinate={liveApproachState.position}
+                            title="Yaklaşan Sürücü"
+                            description={
+                                approachProgress >= 1
+                                    ? 'Buluşma Noktasına Ulaştı!'
+                                    : `Kalan Mesafe: ${liveApproachState.remainingKm} km`
+                            }
+                        >
+                            <View style={[styles.driverMapPin, styles.driverMapPinSelected]}>
+                                <Text style={{ fontSize: 22 }}>🚙</Text>
+                            </View>
+                        </Marker>
                     )}
 
                     {displayedMapDrivers.map((driver) => {
                         const isSelected = selectedMapDriver?.driverId === driver.driverId;
+                        if (isSelected && approachProgress > 0) return null;
                         return (
                             <Marker
                                 key={driver.driverId}
@@ -1112,21 +1230,80 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 </View>
             )}
 
-            {/* Anlık Sürüş Durumu Kutusu */}
+            {/* Anlık Sürüş Durumu Kutusu + Canlı Sohbet & ETA Yaklaşım Simülasyonu */}
             {currentInstantRide && (
                 <View style={styles.rideStatusOverlay}>
-                    <Text style={styles.rideStatusTitle}>Anlık Sürüş Durumu</Text>
-                    <Text style={{ color: '#FFF', marginBottom: 5 }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={styles.rideStatusTitle}>Anlık Sürüş Durumu</Text>
+                        <Text style={{ color: '#00E676', fontWeight: 'bold', fontSize: 12 }}>
+                            {approachProgress >= 1
+                                ? '📍 Sürücü Konumda!'
+                                : `ETA: ~${Math.max(1, Math.round((liveApproachState.remainingKm / 34) * 60))} dk (${liveApproachState.remainingKm} km)`}
+                        </Text>
+                    </View>
+                    <Text style={{ color: '#FFF', marginBottom: 4 }}>
                         Durum:
                         <Text style={{ fontWeight: 'bold', color: currentInstantRide.status === 'accepted' ? '#4CAF50' : '#FF9800' }}>
                             {currentInstantRide.status === 'pending' ? ' Bekleniyor' : ' Sürücü Geliyor!'}
                         </Text>
                     </Text>
-                    <Text style={{ color: '#AAAAAA' }}>Hedef: {currentInstantRide.destination}</Text>
+                    <Text style={{ color: '#AAAAAA', marginBottom: 10 }}>
+                        Hedef: {currentInstantRide.destination} •{' '}
+                        {driverApproachGeometry.source === 'osrm' ? 'OSRM Sokak Ağı' : 'Koridor'}
+                    </Text>
+
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <TouchableOpacity
+                            style={{
+                                flex: 1,
+                                paddingVertical: 9,
+                                borderRadius: 10,
+                                backgroundColor: 'rgba(30, 136, 229, 0.18)',
+                                borderWidth: 1,
+                                borderColor: '#42A5F5',
+                                alignItems: 'center',
+                            }}
+                            onPress={() =>
+                                setChatTarget({
+                                    channelId: `instant_${currentInstantRide.id}`,
+                                    title: `Anlık Sürüş: ${currentInstantRide.destination}`,
+                                    peerName: 'Sürücü',
+                                    currentUserRole: 'passenger',
+                                    currentUserName: userData?.fullName || 'Yolcu',
+                                })
+                            }
+                        >
+                            <Text style={{ color: '#64B5F6', fontWeight: 'bold', fontSize: 12 }}>
+                                💬 Sürücüye Yaz
+                            </Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                            style={{
+                                flex: 1,
+                                paddingVertical: 9,
+                                borderRadius: 10,
+                                backgroundColor: 'rgba(0, 230, 118, 0.16)',
+                                borderWidth: 1,
+                                borderColor: '#00E676',
+                                alignItems: 'center',
+                            }}
+                            onPress={() => {
+                                if (!approachSimRunning && approachProgress >= 1) {
+                                    setApproachProgress(0);
+                                }
+                                setApproachSimRunning((prev) => !prev);
+                            }}
+                        >
+                            <Text style={{ color: '#00E676', fontWeight: 'bold', fontSize: 12 }}>
+                                {approachSimRunning ? '⏸ Durdur' : '▶ Canlı Yaklaşım'}
+                            </Text>
+                        </TouchableOpacity>
+                    </View>
 
                     {currentInstantRide.status === 'pending' && (
                         <TouchableOpacity
-                            style={[styles.dangerButtonOutline, { marginTop: 12, paddingVertical: 8 }]}
+                            style={[styles.dangerButtonOutline, { marginTop: 10, paddingVertical: 8 }]}
                             onPress={async () => {
                                 try {
                                     await updateDoc(doc(db, 'InstantRides', currentInstantRide.id), {
@@ -1153,19 +1330,53 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         </View>
                     )}
 
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                         <View style={{ flex: 1 }}>
                             <Text style={{ color: '#FFF', fontSize: 17, fontWeight: 'bold' }}>
                                 Sürücü: {selectedMapDriver.fullName}
                             </Text>
-                            <Text style={{ color: '#AAAAAA', fontSize: 13 }}>
-                                {selectedMapDriver.vehicleType} | {selectedMapDriver.rating}⭐ • ~{dynamicInstantQuote.distanceKm} km ({dynamicInstantQuote.estimatedMinutes} dk)
+                            <Text style={{ color: '#AAAAAA', fontSize: 12 }}>
+                                {selectedMapDriver.vehicleType} | {selectedMapDriver.rating}⭐ •{' '}
+                                {driverApproachGeometry.source === 'osrm' ? '🛣️ OSRM' : '🛣️ Koridor'} •{' '}
+                                {approachProgress >= 1
+                                    ? '📍 Konuma Ulaştı!'
+                                    : approachProgress > 0
+                                      ? `Yaklaşım ETA: ~${Math.max(1, Math.round((liveApproachState.remainingKm / 34) * 60))} dk (${liveApproachState.remainingKm} km)`
+                                      : `Rota: ~${dynamicInstantQuote.distanceKm} km (${dynamicInstantQuote.estimatedMinutes} dk)`}
                             </Text>
                         </View>
                         <Text style={{ color: '#00E676', fontSize: 22, fontWeight: 'bold' }}>
                             ₺{dynamicInstantQuote.fareTL}
                         </Text>
                     </View>
+
+                    {driverApproachGeometry.coordinates.length >= 2 && (
+                        <TouchableOpacity
+                            style={{
+                                marginBottom: 10,
+                                paddingVertical: 7,
+                                borderRadius: 8,
+                                backgroundColor: 'rgba(0, 230, 118, 0.14)',
+                                borderWidth: 1,
+                                borderColor: 'rgba(0, 230, 118, 0.5)',
+                                alignItems: 'center',
+                            }}
+                            onPress={() => {
+                                if (!approachSimRunning && approachProgress >= 1) {
+                                    setApproachProgress(0);
+                                }
+                                setApproachSimRunning((prev) => !prev);
+                            }}
+                        >
+                            <Text style={{ color: '#00E676', fontSize: 12, fontWeight: 'bold' }}>
+                                {approachSimRunning
+                                    ? '⏸ Canlı Araç Yaklaşım Simülasyonunu Durdur'
+                                    : approachProgress >= 1
+                                      ? '↻ Yaklaşım Simülasyonunu Tekrar Oynat'
+                                      : '▶ Sürücü Yaklaşım & Canlı ETA Simülasyonunu Başlat'}
+                            </Text>
+                        </TouchableOpacity>
+                    )}
 
                     {/* Hızlı Hedef Seçim Çipleri (veya Haritaya Dokunarak Seçim) */}
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
@@ -1657,6 +1868,12 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     </View>
                 </View>
             </Modal>
+
+            <RideChatModal
+                visible={!!chatTarget}
+                target={chatTarget}
+                onClose={() => setChatTarget(null)}
+            />
 
             {/* Alt Menü (Bottom Navigation) */}
             <View style={styles.bottomNav}>

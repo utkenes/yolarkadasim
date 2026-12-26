@@ -1,7 +1,7 @@
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Location from 'expo-location';
 import { addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -21,7 +21,12 @@ import {
 import MapView, { Marker, Polyline } from 'react-native-maps';
 import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 import TspBenchmarkLab from '../components/algorithms/TspBenchmarkLab';
+import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
 import { auth, db } from '../config/firebase';
+import {
+    interpolateAlongPolyline,
+    useRoadGeometry,
+} from '../services/roadGeometryService';
 import { calculateSuggestedPrice } from '../utils/pricing';
 import { calculateRoute, CITY_NAMES } from '../utils/routing';
 
@@ -165,6 +170,9 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const [locationSubscription, setLocationSubscription] = useState<Location.LocationSubscription | null>(null);
     const [incomingRide, setIncomingRide] = useState<any>(null);
     const [activeInstantRides, setActiveInstantRides] = useState<any[]>([]);
+    const [chatTarget, setChatTarget] = useState<ChatContextTarget | null>(null);
+    const [approachSimRunning, setApproachSimRunning] = useState(false);
+    const [approachProgress, setApproachProgress] = useState(0);
 
     const isOnlineRef = useRef(false);
     const isAvailableRef = useRef(true);
@@ -296,6 +304,82 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             setSeats('4');
         }
     }, [vehicle, seats]);
+
+    const activeMapRide = useMemo(
+        () => activeInstantRides.find((r) => r.status === 'accepted' || r.status === 'pending'),
+        [activeInstantRides]
+    );
+
+    const driverPickupWaypoints = useMemo(() => {
+        if (
+            !currentLocation ||
+            !activeMapRide ||
+            typeof activeMapRide.passengerLat !== 'number' ||
+            typeof activeMapRide.passengerLng !== 'number'
+        ) {
+            return [];
+        }
+        return [
+            {
+                latitude: currentLocation.coords.latitude,
+                longitude: currentLocation.coords.longitude,
+            },
+            {
+                latitude: activeMapRide.passengerLat,
+                longitude: activeMapRide.passengerLng,
+            },
+        ];
+    }, [currentLocation, activeMapRide]);
+
+    const driverDropoffWaypoints = useMemo(() => {
+        if (
+            !activeMapRide ||
+            typeof activeMapRide.passengerLat !== 'number' ||
+            typeof activeMapRide.passengerLng !== 'number' ||
+            typeof activeMapRide.destinationLat !== 'number' ||
+            typeof activeMapRide.destinationLng !== 'number'
+        ) {
+            return [];
+        }
+        return [
+            {
+                latitude: activeMapRide.passengerLat,
+                longitude: activeMapRide.passengerLng,
+            },
+            {
+                latitude: activeMapRide.destinationLat,
+                longitude: activeMapRide.destinationLng,
+            },
+        ];
+    }, [activeMapRide]);
+
+    const driverPickupGeometry = useRoadGeometry(
+        driverPickupWaypoints,
+        activeTab === 'Harita' && driverPickupWaypoints.length >= 2
+    );
+    const driverDropoffGeometry = useRoadGeometry(
+        driverDropoffWaypoints,
+        activeTab === 'Harita' && driverDropoffWaypoints.length >= 2
+    );
+
+    useEffect(() => {
+        if (!approachSimRunning) return;
+        const timer = setInterval(() => {
+            setApproachProgress((prev) => {
+                if (prev >= 1) {
+                    setApproachSimRunning(false);
+                    return 1;
+                }
+                return Math.min(1, prev + 0.05);
+            });
+        }, 450);
+        return () => clearInterval(timer);
+    }, [approachSimRunning]);
+
+    const driverApproachState = useMemo(
+        () => interpolateAlongPolyline(driverPickupGeometry.coordinates, approachProgress),
+        [driverPickupGeometry.coordinates, approachProgress]
+    );
 
     // Online/Offline Durumunu Değiştirme
     const toggleOnlineStatus = async () => {
@@ -892,16 +976,38 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                                                     Durum: {req.status}
                                                 </Text>
                                             </View>
-                                            {req.status === 'Bekliyor' && (
-                                                <View style={styles.actionButtons}>
-                                                    <TouchableOpacity style={styles.acceptButton} onPress={() => handleAcceptReservation(req)}>
-                                                        <Text style={styles.actionButtonText}>✓</Text>
-                                                    </TouchableOpacity>
-                                                    <TouchableOpacity style={styles.rejectButton} onPress={() => handleRejectReservation(req.id)}>
-                                                        <Text style={styles.actionButtonText}>✕</Text>
-                                                    </TouchableOpacity>
-                                                </View>
-                                            )}
+                                            <View style={styles.actionButtons}>
+                                                <TouchableOpacity
+                                                    style={[
+                                                        styles.acceptButton,
+                                                        {
+                                                            backgroundColor: '#1E88E5',
+                                                            marginRight: req.status === 'Bekliyor' ? 8 : 0,
+                                                        },
+                                                    ]}
+                                                    onPress={() =>
+                                                        setChatTarget({
+                                                            channelId: `res_${req.id}`,
+                                                            title: `${req.tripInfo?.origin || trip.origin} ➔ ${req.tripInfo?.destination || trip.destination}`,
+                                                            peerName: req.passengerName || 'Yolcu',
+                                                            currentUserRole: 'driver',
+                                                            currentUserName: userData?.fullName || 'Sürücü',
+                                                        })
+                                                    }
+                                                >
+                                                    <Text style={{ fontSize: 15 }}>💬</Text>
+                                                </TouchableOpacity>
+                                                {req.status === 'Bekliyor' && (
+                                                    <>
+                                                        <TouchableOpacity style={styles.acceptButton} onPress={() => handleAcceptReservation(req)}>
+                                                            <Text style={styles.actionButtonText}>✓</Text>
+                                                        </TouchableOpacity>
+                                                        <TouchableOpacity style={styles.rejectButton} onPress={() => handleRejectReservation(req.id)}>
+                                                            <Text style={styles.actionButtonText}>✕</Text>
+                                                        </TouchableOpacity>
+                                                    </>
+                                                )}
+                                            </View>
                                         </View>
                                     ))}
                                 </>
@@ -986,6 +1092,33 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         <Text style={styles.tripDetail}>💵 {ride.price} TL</Text>
                         <Text style={styles.tripDetail}>📅 {new Date(ride.createdAt).toLocaleString('tr-TR')}</Text>
 
+                        {(ride.status === 'pending' || ride.status === 'accepted') && (
+                            <TouchableOpacity
+                                style={{
+                                    marginTop: 12,
+                                    paddingVertical: 9,
+                                    borderRadius: 10,
+                                    backgroundColor: 'rgba(30, 136, 229, 0.16)',
+                                    borderWidth: 1,
+                                    borderColor: '#42A5F5',
+                                    alignItems: 'center',
+                                }}
+                                onPress={() =>
+                                    setChatTarget({
+                                        channelId: `instant_${ride.id}`,
+                                        title: `${ride.origin} ➔ ${ride.destination}`,
+                                        peerName: ride.passengerName || 'Yolcu',
+                                        currentUserRole: 'driver',
+                                        currentUserName: userData?.fullName || 'Sürücü',
+                                    })
+                                }
+                            >
+                                <Text style={{ color: '#64B5F6', fontWeight: 'bold', fontSize: 13 }}>
+                                    💬 Yolcuyla Canlı Mesajlaş
+                                </Text>
+                            </TouchableOpacity>
+                        )}
+
                         {ride.status === 'pending' && (
                             <View style={[styles.row, { marginTop: 15, gap: 10 }]}>
                                 <TouchableOpacity
@@ -1022,8 +1155,11 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     );
 
     const renderHarita = () => {
-        // Yolcunun konumunu göstermek için kabul ettiğimiz veya beklemede olan aktif bir yolculuk olup olmadığını kontrol eder.
-        const activeRide = activeInstantRides.find(r => r.status === 'accepted' || r.status === 'pending');
+        const activeRide = activeMapRide;
+        const remainingEtaMin = Math.max(
+            1,
+            Math.round((driverApproachState.remainingKm / 34) * 60)
+        );
 
         return (
             <View style={{ flex: 1 }}>
@@ -1038,39 +1174,36 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         }}
                         showsUserLocation={true}
                     >
-                        {/* Sürücü -> Yolcu canlı erişim Polyline çizgisi */}
-                        {activeRide && activeRide.passengerLat && activeRide.passengerLng && (
+                        {/* Sürücü -> Yolcu OSRM gerçek karayolu erişim Polyline çizgisi */}
+                        {activeRide && driverPickupGeometry.coordinates.length >= 2 && (
                             <>
                                 <Polyline
-                                    coordinates={[
-                                        {
-                                            latitude: currentLocation.coords.latitude,
-                                            longitude: currentLocation.coords.longitude,
-                                        },
-                                        {
-                                            latitude: activeRide.passengerLat,
-                                            longitude: activeRide.passengerLng,
-                                        },
-                                    ]}
+                                    coordinates={
+                                        approachProgress > 0 &&
+                                        driverApproachState.remainingCoordinates.length >= 2
+                                            ? driverApproachState.remainingCoordinates
+                                            : driverPickupGeometry.coordinates
+                                    }
                                     strokeColor="#00E676"
-                                    strokeWidth={4}
+                                    strokeWidth={4.5}
                                 />
-                                {typeof activeRide.destinationLat === 'number' &&
+                                {approachProgress > 0 && (
+                                    <Marker
+                                        coordinate={driverApproachState.position}
+                                        title="Yaklaşan Sürücü Aracı"
+                                        description={`Kalan Mesafe: ${driverApproachState.remainingKm} km`}
+                                    >
+                                        <Text style={{ fontSize: 28 }}>🚙</Text>
+                                    </Marker>
+                                )}
+                                {driverDropoffGeometry.coordinates.length >= 2 &&
+                                    typeof activeRide.destinationLat === 'number' &&
                                     typeof activeRide.destinationLng === 'number' && (
                                         <>
                                             <Polyline
-                                                coordinates={[
-                                                    {
-                                                        latitude: activeRide.passengerLat,
-                                                        longitude: activeRide.passengerLng,
-                                                    },
-                                                    {
-                                                        latitude: activeRide.destinationLat,
-                                                        longitude: activeRide.destinationLng,
-                                                    },
-                                                ]}
+                                                coordinates={driverDropoffGeometry.coordinates}
                                                 strokeColor="#FF9800"
-                                                strokeWidth={3}
+                                                strokeWidth={3.5}
                                                 lineDashPattern={[8, 5]}
                                             />
                                             <Marker
@@ -1108,14 +1241,75 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                     </View>
                 )}
 
-                {/* Sürücü Harita Bilgi Kutusu */}
+                {/* Sürücü Harita Bilgi Kutusu + OSRM & Canlı Mesajlaşma / Simülasyon */}
                 {activeRide && (
                     <View style={styles.mapActionOverlay}>
-                        <Text style={{ color: '#FF9800', fontSize: 16, fontWeight: 'bold', marginBottom: 5 }}>
-                            {activeRide.status === 'pending' ? 'Yeni Çağrı!' : 'Yolcuya Gidiliyor'}
-                        </Text>
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                            <Text style={{ color: '#FF9800', fontSize: 16, fontWeight: 'bold' }}>
+                                {activeRide.status === 'pending' ? 'Yeni Çağrı!' : 'Yolcuya Gidiliyor'}
+                            </Text>
+                            <Text style={{ color: '#00E676', fontSize: 12, fontWeight: 'bold' }}>
+                                {approachProgress >= 1
+                                    ? '📍 Konumda!'
+                                    : `~${remainingEtaMin} dk (${driverApproachState.remainingKm} km)`}
+                            </Text>
+                        </View>
                         <Text style={{ color: '#FFF', fontWeight: 'bold' }}>Yolcu: {activeRide.passengerName}</Text>
-                        <Text style={{ color: '#AAAAAA' }}>Hedef: {activeRide.destination}</Text>
+                        <Text style={{ color: '#AAAAAA', marginBottom: 10 }}>
+                            Hedef: {activeRide.destination} •{' '}
+                            {driverPickupGeometry.source === 'osrm' ? 'OSRM Sokak Ağı' : 'Koridor'}
+                        </Text>
+
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                            <TouchableOpacity
+                                style={{
+                                    flex: 1,
+                                    paddingVertical: 9,
+                                    borderRadius: 10,
+                                    backgroundColor: 'rgba(30, 136, 229, 0.2)',
+                                    borderWidth: 1,
+                                    borderColor: '#42A5F5',
+                                    alignItems: 'center',
+                                }}
+                                onPress={() =>
+                                    setChatTarget({
+                                        channelId: `instant_${activeRide.id}`,
+                                        title: `${activeRide.origin} ➔ ${activeRide.destination}`,
+                                        peerName: activeRide.passengerName || 'Yolcu',
+                                        currentUserRole: 'driver',
+                                        currentUserName: userData?.fullName || 'Sürücü',
+                                    })
+                                }
+                            >
+                                <Text style={{ color: '#64B5F6', fontWeight: 'bold', fontSize: 12 }}>
+                                    💬 Yolcuyla Sohbet
+                                </Text>
+                            </TouchableOpacity>
+
+                            {driverPickupGeometry.coordinates.length >= 2 && (
+                                <TouchableOpacity
+                                    style={{
+                                        flex: 1,
+                                        paddingVertical: 9,
+                                        borderRadius: 10,
+                                        backgroundColor: 'rgba(0, 230, 118, 0.16)',
+                                        borderWidth: 1,
+                                        borderColor: '#00E676',
+                                        alignItems: 'center',
+                                    }}
+                                    onPress={() => {
+                                        if (!approachSimRunning && approachProgress >= 1) {
+                                            setApproachProgress(0);
+                                        }
+                                        setApproachSimRunning((prev) => !prev);
+                                    }}
+                                >
+                                    <Text style={{ color: '#00E676', fontWeight: 'bold', fontSize: 12 }}>
+                                        {approachSimRunning ? '⏸ Durdur' : '▶ Yaklaşım Sim.'}
+                                    </Text>
+                                </TouchableOpacity>
+                            )}
+                        </View>
                     </View>
                 )}
             </View>
@@ -1458,6 +1652,12 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                     </View>
                 </Modal>
             )}
+
+            <RideChatModal
+                visible={!!chatTarget}
+                target={chatTarget}
+                onClose={() => setChatTarget(null)}
+            />
 
             {/* Alt Menü (Bottom Navigation) */}
             <View style={styles.bottomNav}>

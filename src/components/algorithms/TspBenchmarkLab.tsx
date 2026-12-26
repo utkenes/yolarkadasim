@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import MapView, { Marker, Polyline } from 'react-native-maps';
 import {
@@ -10,6 +10,10 @@ import {
     PDTSPRequest,
     PRESET_PDTSP_SCENARIOS,
 } from '../../algorithms';
+import {
+    interpolateAlongPolyline,
+    useRoadGeometry,
+} from '../../services/roadGeometryService';
 
 interface TspBenchmarkLabProps {
     driverLocation?: GeoPoint | null;
@@ -33,6 +37,8 @@ export default function TspBenchmarkLab({
     const [showBaselinePolyline, setShowBaselinePolyline] = useState<boolean>(true);
     const [showOptimalPolyline, setShowOptimalPolyline] = useState<boolean>(true);
     const [showAllSteps, setShowAllSteps] = useState<boolean>(false);
+    const [simRunning, setSimRunning] = useState<boolean>(false);
+    const [simProgress, setSimProgress] = useState<number>(0);
 
     // Canlı InstantRides içinde koordinatlı en az 2 talep varsa canlı senaryo oluştur
     const liveRequests: PDTSPRequest[] = useMemo(() => {
@@ -123,6 +129,39 @@ export default function TspBenchmarkLab({
         const found = report.algorithms.find((a) => a.algorithmId === selectedAlgorithmId);
         return found || report.bestSolution;
     }, [report, selectedAlgorithmId]);
+
+    const optimalRoadGeometry = useRoadGeometry(
+        displayedSolution.polylineCoordinates,
+        showOptimalPolyline && displayedSolution.polylineCoordinates.length >= 2
+    );
+    const baselineRoadGeometry = useRoadGeometry(
+        report.baselineSequential.polylineCoordinates,
+        showBaselinePolyline && report.baselineSequential.polylineCoordinates.length >= 2
+    );
+
+    useEffect(() => {
+        setSimRunning(false);
+        setSimProgress(0);
+    }, [activeScenario.id, capacityOverride, enforceTimeWindows, displayedSolution.algorithmId]);
+
+    useEffect(() => {
+        if (!simRunning) return;
+        const timer = setInterval(() => {
+            setSimProgress((prev) => {
+                if (prev >= 1) {
+                    setSimRunning(false);
+                    return 1;
+                }
+                return Math.min(1, prev + 0.025);
+            });
+        }, 260);
+        return () => clearInterval(timer);
+    }, [simRunning]);
+
+    const simState = useMemo(
+        () => interpolateAlongPolyline(optimalRoadGeometry.coordinates, simProgress),
+        [optimalRoadGeometry.coordinates, simProgress]
+    );
 
     const mapRegion = useMemo(() => {
         const pts = displayedSolution.polylineCoordinates;
@@ -318,6 +357,37 @@ export default function TspBenchmarkLab({
                     </TouchableOpacity>
                 </View>
 
+                <View style={styles.osrmSimStrip}>
+                    <Text style={styles.osrmSourceBadge}>
+                        {optimalRoadGeometry.source === 'osrm'
+                            ? '🛣️ Gerçek Sokak Ağı (OSRM)'
+                            : '🛣️ Kavisli Koridor'}
+                        {simProgress > 0
+                            ? ` • Kalan ETA: ~${Math.max(
+                                  0,
+                                  Math.round(displayedSolution.estimatedMinutes * (1 - simProgress))
+                              )} dk`
+                            : ''}
+                    </Text>
+                    <TouchableOpacity
+                        style={[styles.simPlayBtn, simRunning && styles.simPlayBtnActive]}
+                        onPress={() => {
+                            if (!simRunning && simProgress >= 1) {
+                                setSimProgress(0);
+                            }
+                            setSimRunning((prev) => !prev);
+                        }}
+                    >
+                        <Text style={styles.simPlayBtnText}>
+                            {simRunning
+                                ? '⏸ Durdur'
+                                : simProgress > 0 && simProgress < 1
+                                  ? '▶ Devam Et'
+                                  : '▶ Canlı Rota Simülasyonu'}
+                        </Text>
+                    </TouchableOpacity>
+                </View>
+
                 <View style={styles.mapContainer}>
                     <MapView
                         key={`${activeScenario.id}-${capacityOverride}-${enforceTimeWindows ? 'tw1' : 'tw0'}`}
@@ -325,28 +395,38 @@ export default function TspBenchmarkLab({
                         initialRegion={mapRegion}
                     >
                         {showBaselinePolyline &&
-                            report.baselineSequential.polylineCoordinates.length >= 2 && (
+                            baselineRoadGeometry.coordinates.length >= 2 && (
                                 <Polyline
-                                    coordinates={report.baselineSequential.polylineCoordinates}
-                                    strokeColor="rgba(244, 67, 54, 0.75)"
+                                    coordinates={baselineRoadGeometry.coordinates}
+                                    strokeColor="rgba(244, 67, 54, 0.72)"
                                     strokeWidth={2.5}
                                     lineDashPattern={[8, 6]}
                                 />
                             )}
 
                         {showOptimalPolyline &&
-                            displayedSolution.polylineCoordinates.length >= 2 && (
+                            optimalRoadGeometry.coordinates.length >= 2 && (
                                 <Polyline
-                                    coordinates={displayedSolution.polylineCoordinates}
+                                    coordinates={
+                                        simProgress > 0 && simState.remainingCoordinates.length >= 2
+                                            ? simState.remainingCoordinates
+                                            : optimalRoadGeometry.coordinates
+                                    }
                                     strokeColor="#00E676"
                                     strokeWidth={4.5}
                                 />
                             )}
 
-                        {/* Sürücü Başlangıç Noktası */}
+                        {/* Sürücü Başlangıç veya Canlı İlerleyen Simülasyon Aracı */}
                         <Marker
-                            coordinate={activeScenario.driverStart}
-                            title="Başlangıç (Sürücü)"
+                            coordinate={
+                                simProgress > 0 ? simState.position : activeScenario.driverStart
+                            }
+                            title={
+                                simProgress > 0
+                                    ? `Canlı Sürüş (%${Math.round(simProgress * 100)})`
+                                    : 'Başlangıç (Sürücü)'
+                            }
                             description={activeScenario.driverStart.label}
                         >
                             <View style={styles.driverStartMarker}>
@@ -854,6 +934,39 @@ const styles = StyleSheet.create({
         fontWeight: 'bold',
     },
     legendGreenText: {
+        color: '#00E676',
+        fontSize: 11,
+        fontWeight: 'bold',
+    },
+    osrmSimStrip: {
+        flexDirection: 'row',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        backgroundColor: '#141A1D',
+        borderTopWidth: 1,
+        borderTopColor: '#263238',
+    },
+    osrmSourceBadge: {
+        color: '#90CAF9',
+        fontSize: 11,
+        fontWeight: '600',
+        flex: 1,
+    },
+    simPlayBtn: {
+        backgroundColor: 'rgba(0, 230, 118, 0.14)',
+        borderWidth: 1,
+        borderColor: '#00E676',
+        borderRadius: 8,
+        paddingHorizontal: 10,
+        paddingVertical: 4,
+    },
+    simPlayBtnActive: {
+        backgroundColor: 'rgba(255, 152, 0, 0.2)',
+        borderColor: '#FF9800',
+    },
+    simPlayBtnText: {
         color: '#00E676',
         fontSize: 11,
         fontWeight: 'bold',

@@ -77,5 +77,15 @@ service cloud.firestore {
       allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow create: if isSignedIn();
     }
+
+    // Uygulama İçi Sürücü-Yolcu Canlı Mesajlaşma (Sefer & Anlık Sürüş)
+    match /Messages/{messageId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 1000;
+    }
   }
 }

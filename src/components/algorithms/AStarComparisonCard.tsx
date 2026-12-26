@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import MapView, { Marker, Polyline } from 'react-native-maps';
 import { compareRoutingAlgorithms } from '../../algorithms';
+import { useRoadGeometry } from '../../services/roadGeometryService';
 
 interface AStarComparisonCardProps {
     origin: string;
@@ -19,6 +20,7 @@ export default function AStarComparisonCard({ origin, destination }: AStarCompar
     }, [origin, destination]);
 
     const coordinates = comparison?.aStar.coordinates ?? [];
+    const roadGeometry = useRoadGeometry(coordinates, showMapPreview && coordinates.length >= 2);
 
     const initialRegion = useMemo(() => {
         if (coordinates.length === 0) {
@@ -138,13 +140,20 @@ export default function AStarComparisonCard({ origin, destination }: AStarCompar
 
             {showMapPreview && coordinates.length >= 2 && (
                 <View style={styles.mapWrapper}>
+                    <View style={styles.geomBadge}>
+                        <Text style={styles.geomBadgeText}>
+                            {roadGeometry.source === 'osrm'
+                                ? '🛣️ Gerçek Karayolu Geometrisi (OSRM)'
+                                : '🛣️ Kavisli Koridor Geometrisi'}
+                        </Text>
+                    </View>
                     <MapView
                         key={`${origin}-${destination}`}
                         style={styles.map}
                         initialRegion={initialRegion}
                     >
                         <Polyline
-                            coordinates={coordinates}
+                            coordinates={roadGeometry.coordinates}
                             strokeColor="#FF9800"
                             strokeWidth={4}
                         />
@@ -298,11 +307,29 @@ const styles = StyleSheet.create({
     },
     mapWrapper: {
         marginTop: 10,
-        height: 200,
+        height: 210,
         borderRadius: 12,
         overflow: 'hidden',
         borderWidth: 1,
         borderColor: '#37474F',
+        position: 'relative',
+    },
+    geomBadge: {
+        position: 'absolute',
+        top: 8,
+        left: 8,
+        zIndex: 10,
+        backgroundColor: 'rgba(18, 25, 33, 0.88)',
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: 'rgba(255, 152, 0, 0.45)',
+    },
+    geomBadgeText: {
+        color: '#FFB74D',
+        fontSize: 10,
+        fontWeight: 'bold',
     },
     map: {
         flex: 1,
