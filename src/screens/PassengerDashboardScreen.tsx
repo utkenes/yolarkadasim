@@ -7,12 +7,8 @@ import {
     TouchableOpacity,
     ScrollView,
     SafeAreaView,
-    Image,
     Alert,
     ActivityIndicator,
-    KeyboardAvoidingView,
-    Platform,
-    Modal,
 } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { auth, db } from '../config/firebase';
@@ -32,6 +28,9 @@ import {
 } from '../algorithms';
 import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
+import { DriverProfileModal, RatingReviewModal } from '../components/passenger/PassengerModals';
+import PassengerWalletSection from '../components/passenger/PassengerWalletSection';
+import UserProfileSection from '../components/profile/UserProfileSection';
 import {
     interpolateAlongPolyline,
     useRoadGeometry,
@@ -71,8 +70,6 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
 
     // Canlı Cüzdan State'leri
     const [walletTransactions, setWalletTransactions] = useState<any[]>([]);
-    const [showTopUpPanel, setShowTopUpPanel] = useState(false);
-    const [customTopUpAmount, setCustomTopUpAmount] = useState('500');
     const [processingTopUp, setProcessingTopUp] = useState(false);
 
     // Değerlendirme Modal State'leri
@@ -1473,7 +1470,6 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 createdAt: new Date().toISOString(),
             });
 
-            setShowTopUpPanel(false);
             Alert.alert('Başarılı', `₺${amountToAdd.toLocaleString('tr-TR')} bakiyenize eklendi.`);
         } catch (err: any) {
             console.error('Bakiye yükleme hatası:', err);
@@ -1483,246 +1479,30 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
         }
     };
 
-    const renderCuzdan = () => {
-        const liveBalance = Number(userData?.walletBalance ?? 0);
-
-        // Eğer WalletTransactions boşsa onaylı rezervasyonlardan geçmiş özeti türet
-        const displayTransactions =
-            walletTransactions.length > 0
-                ? walletTransactions
-                : myReservations
-                      .filter((r) => r.status === 'Onaylandı')
-                      .map((r) => ({
-                          id: `res-${r.id}`,
-                          type: 'debit',
-                          title: `Bilet: ${r.tripInfo?.origin} ➔ ${r.tripInfo?.destination}`,
-                          amount: Number(r.tripInfo?.price || 0),
-                          createdAt: r.createdAt,
-                      }));
-
-        return (
-            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-                <Text style={styles.sectionTitle}>💳 Cüzdanım</Text>
-
-                <View style={styles.walletCard}>
-                    <Text style={styles.walletLabel}>Mevcut Firestore Bakiyesi</Text>
-                    <Text style={styles.walletBalance}>
-                        ₺ {liveBalance.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </Text>
-                    <TouchableOpacity
-                        style={styles.addMoneyButton}
-                        activeOpacity={0.8}
-                        onPress={() => setShowTopUpPanel(!showTopUpPanel)}
-                    >
-                        <Text style={styles.addMoneyText}>
-                            {showTopUpPanel ? '✕ Paneli Kapat' : '+ Bakiye Yükle'}
-                        </Text>
-                    </TouchableOpacity>
-                </View>
-
-                {showTopUpPanel && (
-                    <View style={styles.card}>
-                        <Text style={styles.subTitle}>Hızlı Bakiye Yükle</Text>
-                        <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
-                            {[250, 500, 1000].map((preset) => (
-                                <TouchableOpacity
-                                    key={`topup-${preset}`}
-                                    style={[
-                                        styles.secondaryButton,
-                                        { flex: 1, paddingVertical: 10 },
-                                        customTopUpAmount === String(preset) && {
-                                            backgroundColor: 'rgba(255, 152, 0, 0.25)',
-                                        },
-                                    ]}
-                                    onPress={() => setCustomTopUpAmount(String(preset))}
-                                >
-                                    <Text style={styles.secondaryButtonText}>+₺{preset}</Text>
-                                </TouchableOpacity>
-                            ))}
-                        </View>
-
-                        <Text style={styles.label}>Özel Tutar (TL)</Text>
-                        <TextInput
-                            style={styles.input}
-                            keyboardType="numeric"
-                            value={customTopUpAmount}
-                            onChangeText={setCustomTopUpAmount}
-                            placeholder="Örn: 500"
-                            placeholderTextColor="#AAAAAA"
-                        />
-
-                        <TouchableOpacity
-                            style={styles.primaryButton}
-                            onPress={() => handleTopUpWallet(Number(customTopUpAmount))}
-                            disabled={processingTopUp}
-                        >
-                            {processingTopUp ? (
-                                <ActivityIndicator color="#FFFFFF" />
-                            ) : (
-                                <Text style={styles.primaryButtonText}>
-                                    ₺{customTopUpAmount || '0'} Yüklemeyi Onayla
-                                </Text>
-                            )}
-                        </TouchableOpacity>
-                    </View>
-                )}
-
-                <Text style={styles.subTitle}>Son İşlemler ({displayTransactions.length})</Text>
-                <View style={styles.card}>
-                    {displayTransactions.length === 0 ? (
-                        <Text style={{ color: '#AAAAAA' }}>
-                            Henüz cüzdan hareketiniz bulunmuyor. Üstteki "+ Bakiye Yükle" butonuyla bakiye ekleyebilirsiniz.
-                        </Text>
-                    ) : (
-                        displayTransactions.map((tx) => {
-                            const isCredit = tx.type === 'credit';
-                            return (
-                                <View key={tx.id} style={styles.historyItem}>
-                                    <View style={{ flex: 1, marginRight: 10 }}>
-                                        <Text style={styles.historyTitle}>{tx.title}</Text>
-                                        <Text style={styles.historyDate}>
-                                            {tx.createdAt
-                                                ? new Date(tx.createdAt).toLocaleString('tr-TR')
-                                                : '-'}
-                                        </Text>
-                                    </View>
-                                    <Text
-                                        style={
-                                            isCredit
-                                                ? styles.historyAmountPositive
-                                                : styles.historyAmountNegative
-                                        }
-                                    >
-                                        {isCredit ? '+' : '-'} ₺{Number(tx.amount || 0).toLocaleString('tr-TR')}
-                                    </Text>
-                                </View>
-                            );
-                        })
-                    )}
-                </View>
-            </ScrollView>
+    const handleConfirmLogout = () => {
+        Alert.alert(
+            'Çıkış Yap',
+            'Hesabınızdan çıkış yapmak istediğinize emin misiniz?',
+            [
+                { text: 'İptal', style: 'cancel' },
+                {
+                    text: 'Çıkış Yap',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            await auth.signOut();
+                            if (onLogout) {
+                                onLogout();
+                            }
+                        } catch (error) {
+                            console.error('Çıkış yaparken hata:', error);
+                            Alert.alert('Hata', 'Çıkış işlemi başarısız oldu.');
+                        }
+                    },
+                },
+            ]
         );
     };
-
-    const renderProfil = () => (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-            <Text style={styles.sectionTitle}>👤 Yolcu Profili</Text>
-
-            <View style={[styles.card, { alignItems: 'center', paddingVertical: 30 }]}>
-                <View style={[styles.profileBadge, { width: 80, height: 80, borderRadius: 40, marginBottom: 16 }]}>
-                    <Text style={[styles.profileInitials, { fontSize: 32 }]}>
-                        {userData ? userData.fullName?.substring(0, 2).toUpperCase() : 'US'}
-                    </Text>
-                </View>
-                <Text style={{ color: '#FFFFFF', fontSize: 24, fontWeight: 'bold', marginBottom: 4 }}>
-                    {userData ? userData.fullName : 'Yükleniyor...'}
-                </Text>
-                <Text style={{ color: '#AAAAAA', fontSize: 16, marginBottom: 16 }}>
-                    @{userData ? userData.username : 'kullanici_adi'}
-                </Text>
-            </View>
-
-            <View style={styles.card}>
-                <View style={[styles.row, { justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }]}>
-                    <Text style={[styles.subTitle, { marginBottom: 0 }]}>Hesap Bilgileri</Text>
-                    <TouchableOpacity onPress={() => setIsEditingProfile(!isEditingProfile)}>
-                        <Text style={{ color: '#FF9800', fontWeight: 'bold' }}>
-                            {isEditingProfile ? 'İptal Et' : 'Düzenle'}
-                        </Text>
-                    </TouchableOpacity>
-                </View>
-
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Ad Soyad</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editFullName}
-                            onChangeText={setEditFullName}
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>{userData ? userData.fullName : 'Yükleniyor...'}</Text>
-                    )}
-                </View>
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Kullanıcı Adı</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editUsername}
-                            onChangeText={setEditUsername}
-                            autoCapitalize="none"
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>@{userData ? userData.username : 'kullanici_adi'}</Text>
-                    )}
-                </View>
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Telefon</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editPhone}
-                            onChangeText={setEditPhone}
-                            keyboardType="phone-pad"
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>{userData ? userData.phone : 'Yükleniyor...'}</Text>
-                    )}
-                </View>
-                <View style={styles.historyItem}>
-                    <Text style={{ color: '#AAAAAA' }}>E-Posta</Text>
-                    <Text style={{ color: '#FFFFFF' }}>{userData ? userData.email : 'Yükleniyor...'}</Text>
-                </View>
-                <View style={styles.historyItem}>
-                    <Text style={{ color: '#AAAAAA' }}>Rol</Text>
-                    <Text style={{ color: '#FF9800', fontWeight: 'bold' }}>{userData ? userData.role : 'Yolcu'}</Text>
-                </View>
-
-                {isEditingProfile && (
-                    <TouchableOpacity
-                        style={[styles.primaryButton, { marginTop: 16 }]}
-                        onPress={handleUpdateProfile}
-                        disabled={updatingProfile}
-                    >
-                        {updatingProfile ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.primaryButtonText}>Kaydet</Text>}
-                    </TouchableOpacity>
-                )}
-            </View>
-
-            <TouchableOpacity
-                style={[styles.dangerButtonOutline, { marginTop: 20, paddingVertical: 16 }]}
-                activeOpacity={0.8}
-                onPress={() => {
-                    Alert.alert(
-                        "Çıkış Yap",
-                        "Hesabınızdan çıkış yapmak istediğinize emin misiniz?",
-                        [
-                            { text: "İptal", style: "cancel" },
-                            {
-                                text: "Çıkış Yap", style: "destructive", onPress: async () => {
-                                    try {
-                                        await auth.signOut();
-                                        if (onLogout) {
-                                            onLogout();
-                                        }
-                                    } catch (error) {
-                                        console.error("Çıkış yaparken hata:", error);
-                                        Alert.alert("Hata", "Çıkış işlemi başarısız oldu.");
-                                    }
-                                }
-                            }
-                        ]
-                    );
-                }}
-            >
-                <Text style={[styles.dangerButtonText, { fontSize: 16 }]}>Çıkış Yap</Text>
-            </TouchableOpacity>
-        </ScrollView>
-    );
 
     return (
         <SafeAreaView style={styles.container}>
@@ -1741,133 +1521,54 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 {activeTab === 'Ara' && renderAra()}
                 {activeTab === 'Biletlerim' && renderBiletlerim()}
                 {activeTab === 'Harita' && renderHarita()}
-                {activeTab === 'Cuzdan' && renderCuzdan()}
-                {activeTab === 'Profil' && renderProfil()}
+                {activeTab === 'Cuzdan' && (
+                    <PassengerWalletSection
+                        walletBalance={Number(userData?.walletBalance ?? 0)}
+                        walletTransactions={walletTransactions}
+                        myReservations={myReservations}
+                        processingTopUp={processingTopUp}
+                        onTopUpWallet={handleTopUpWallet}
+                    />
+                )}
+                {activeTab === 'Profil' && (
+                    <UserProfileSection
+                        title="👤 Yolcu Profili"
+                        defaultRoleLabel="Yolcu"
+                        userData={userData}
+                        showReviewsSection={false}
+                        isEditingProfile={isEditingProfile}
+                        editFullName={editFullName}
+                        editUsername={editUsername}
+                        editPhone={editPhone}
+                        updatingProfile={updatingProfile}
+                        onToggleEdit={() => setIsEditingProfile(!isEditingProfile)}
+                        onChangeFullName={setEditFullName}
+                        onChangeUsername={setEditUsername}
+                        onChangePhone={setEditPhone}
+                        onSaveProfile={handleUpdateProfile}
+                        onConfirmLogout={handleConfirmLogout}
+                    />
+                )}
             </View>
 
-            {/* Değerlendirme Modalı */}
-            <Modal
-                transparent={true}
+            <RatingReviewModal
                 visible={isRatingModalVisible}
-                animationType="fade"
-                onRequestClose={() => setIsRatingModalVisible(false)}
-            >
-                <View style={styles.modalOverlay}>
-                    <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={styles.modalContent}>
-                        <Text style={styles.modalTitle}>Sürücüyü Değerlendir</Text>
+                ratingValue={ratingValue}
+                reviewText={reviewText}
+                submitting={submittingReview}
+                onChangeRating={setRatingValue}
+                onChangeText={setReviewText}
+                onClose={() => setIsRatingModalVisible(false)}
+                onSubmit={submitReview}
+            />
 
-                        <View style={styles.starsContainer}>
-                            {[1, 2, 3, 4, 5].map((star) => (
-                                <TouchableOpacity key={star} onPress={() => setRatingValue(star)}>
-                                    <Text style={[styles.starIcon, { color: star <= ratingValue ? '#FFC107' : '#555555' }]}>
-                                        ★
-                                    </Text>
-                                </TouchableOpacity>
-                            ))}
-                        </View>
-                        <Text style={styles.ratingLabel}>{ratingValue} Yıldız</Text>
-
-                        <TextInput
-                            style={styles.reviewInput}
-                            placeholder="Yolculuk nasıldı? (İsteğe bağlı)"
-                            placeholderTextColor="#AAAAAA"
-                            multiline
-                            numberOfLines={4}
-                            value={reviewText}
-                            onChangeText={setReviewText}
-                        />
-
-                        <View style={styles.modalButtons}>
-                            <TouchableOpacity
-                                style={[styles.secondaryButton, { flex: 1, marginRight: 8 }]}
-                                onPress={() => setIsRatingModalVisible(false)}
-                            >
-                                <Text style={styles.secondaryButtonText}>İptal</Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                                style={[styles.primaryButton, { flex: 1, marginLeft: 8 }]}
-                                onPress={submitReview}
-                                disabled={submittingReview}
-                            >
-                                {submittingReview ? <ActivityIndicator color="#FFF" /> : <Text style={styles.primaryButtonText}>Gönder</Text>}
-                            </TouchableOpacity>
-                        </View>
-                    </KeyboardAvoidingView>
-                </View>
-            </Modal>
-
-            {/* Sürücü Bilgileri Modalı */}
-            <Modal
-                transparent={true}
+            <DriverProfileModal
                 visible={isDriverModalVisible}
-                animationType="slide"
-                onRequestClose={() => setIsDriverModalVisible(false)}
-            >
-                <View style={styles.modalOverlay}>
-                    <View style={[styles.modalContent, { maxHeight: '80%', padding: 0, overflow: 'hidden' }]}>
-                        {loadingDriver ? (
-                            <View style={{ padding: 40 }}>
-                                <ActivityIndicator size="large" color="#FF9800" />
-                                <Text style={{ color: '#FFF', marginTop: 10 }}>Sürücü bilgileri yükleniyor...</Text>
-                            </View>
-                        ) : selectedDriverProfile && (
-                            <ScrollView style={{ width: '100%' }} contentContainerStyle={{ padding: 20 }}>
-                                <View style={{ alignItems: 'center', marginBottom: 20 }}>
-                                    <View style={[styles.driverProfileBadge, { width: 64, height: 64, borderRadius: 32 }]}>
-                                        <Text style={[styles.driverInitials, { fontSize: 28 }]}>
-                                            {selectedDriverProfile.fullName?.substring(0, 2).toUpperCase() || 'SÜ'}
-                                        </Text>
-                                    </View>
-                                    <Text style={{ color: '#FFF', fontSize: 22, fontWeight: 'bold', marginTop: 12 }}>
-                                        {selectedDriverProfile.fullName}
-                                    </Text>
-                                    <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 8 }}>
-                                        <Text style={{ color: '#FFC107', fontSize: 18, marginRight: 4 }}>⭐</Text>
-                                        <Text style={{ color: '#FFF', fontSize: 16, fontWeight: 'bold' }}>
-                                            {driverReviews.length > 0 ? (driverReviews.reduce((acc, curr) => acc + curr.rating, 0) / driverReviews.length).toFixed(1) : '5.0'}
-                                        </Text>
-                                        <Text style={{ color: '#AAAAAA', fontSize: 14, marginLeft: 8 }}>
-                                            ({driverReviews.length} Değerlendirme)
-                                        </Text>
-                                    </View>
-                                </View>
-
-                                <View style={{ backgroundColor: '#2A2A2A', borderRadius: 8, padding: 16, marginBottom: 20 }}>
-                                    <Text style={{ color: '#FFF', fontSize: 16, fontWeight: 'bold', marginBottom: 10 }}>Son Yorumlar</Text>
-                                    {driverReviews.length === 0 ? (
-                                        <Text style={{ color: '#AAAAAA' }}>Henüz değerlendirme yok.</Text>
-                                    ) : (
-                                        driverReviews.slice(0, 5).map(rev => (
-                                            <View key={rev.id} style={{ borderBottomWidth: 1, borderBottomColor: '#333', paddingVertical: 10 }}>
-                                                <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                                                    <Text style={{ color: '#FFF', fontWeight: 'bold', fontSize: 14 }}>{rev.passengerName}</Text>
-                                                    <Text style={{ color: '#FFC107', fontSize: 12 }}>
-                                                        {[...Array(5)].map((_, i) => (i < rev.rating ? '★' : '☆')).join('')}
-                                                    </Text>
-                                                </View>
-                                                {rev.comment ? (
-                                                    <Text style={{ color: '#AAAAAA', fontStyle: 'italic', fontSize: 13, marginBottom: 4 }}>"{rev.comment}"</Text>
-                                                ) : null}
-                                                <Text style={{ color: '#666', fontSize: 11 }}>
-                                                    {new Date(rev.createdAt).toLocaleDateString('tr-TR')}
-                                                </Text>
-                                            </View>
-                                        ))
-                                    )}
-                                </View>
-
-                                <TouchableOpacity
-                                    style={styles.primaryButton}
-                                    activeOpacity={0.8}
-                                    onPress={() => setIsDriverModalVisible(false)}
-                                >
-                                    <Text style={styles.primaryButtonText}>Kapat</Text>
-                                </TouchableOpacity>
-                            </ScrollView>
-                        )}
-                    </View>
-                </View>
-            </Modal>
+                loading={loadingDriver}
+                driverProfile={selectedDriverProfile}
+                driverReviews={driverReviews}
+                onClose={() => setIsDriverModalVisible(false)}
+            />
 
             <RideChatModal
                 visible={!!chatTarget}

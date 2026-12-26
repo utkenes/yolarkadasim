@@ -5,10 +5,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
-    Animated,
     KeyboardAvoidingView,
     Modal,
-    PanResponder,
     Platform,
     SafeAreaView,
     ScrollView,
@@ -22,6 +20,9 @@ import MapView, { Marker, Polyline } from 'react-native-maps';
 import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 import TspBenchmarkLab from '../components/algorithms/TspBenchmarkLab';
 import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
+import DriverEarningsSection from '../components/driver/DriverEarningsSection';
+import SwipeToggle from '../components/driver/SwipeToggle';
+import UserProfileSection from '../components/profile/UserProfileSection';
 import { auth, db } from '../config/firebase';
 import {
     interpolateAlongPolyline,
@@ -31,112 +32,6 @@ import { calculateSuggestedPrice } from '../utils/pricing';
 import { calculateRoute, CITY_NAMES } from '../utils/routing';
 
 type TabType = 'YeniSefer' | 'Seferlerim' | 'TSPLab' | 'Harita' | 'Talepler' | 'Kazanc' | 'Profil';
-
-const SwipeToggle = ({ isOnline, onToggle, loading }: { isOnline: boolean, onToggle: () => void, loading: boolean }) => {
-    const slideWidth = 140;
-    const thumbWidth = 44;
-    const maxSlide = slideWidth - thumbWidth;
-
-    const pan = React.useRef(new Animated.Value(isOnline ? maxSlide : 0)).current;
-
-    const isOnlineRef = React.useRef(isOnline);
-    const loadingRef = React.useRef(loading);
-    const onToggleRef = React.useRef(onToggle);
-
-    React.useEffect(() => {
-        isOnlineRef.current = isOnline;
-        loadingRef.current = loading;
-        onToggleRef.current = onToggle;
-    }, [isOnline, loading, onToggle]);
-
-    React.useEffect(() => {
-        Animated.spring(pan, {
-            toValue: isOnline ? maxSlide : 0,
-            useNativeDriver: false,
-            friction: 8,
-            tension: 40
-        }).start();
-    }, [isOnline]);
-
-    const panResponder = React.useRef(
-        PanResponder.create({
-            onStartShouldSetPanResponder: () => true,
-            onPanResponderMove: (_, gestureState) => {
-                if (loadingRef.current) return;
-                const online = isOnlineRef.current;
-                let newX = (online ? maxSlide : 0) + gestureState.dx;
-                if (newX < 0) newX = 0;
-                if (newX > maxSlide) newX = maxSlide;
-                pan.setValue(newX);
-            },
-            onPanResponderRelease: (_, gestureState) => {
-                if (loadingRef.current) return;
-                const online = isOnlineRef.current;
-                let currentX = (online ? maxSlide : 0) + gestureState.dx;
-                if (!online && currentX > maxSlide * 0.65) {
-                    onToggleRef.current();
-                } else if (online && currentX < maxSlide * 0.35) {
-                    onToggleRef.current();
-                } else {
-                    Animated.spring(pan, {
-                        toValue: online ? maxSlide : 0,
-                        useNativeDriver: false,
-                        friction: 8,
-                        tension: 40
-                    }).start();
-                }
-            },
-        })
-    ).current;
-
-    return (
-        <View style={{
-            width: slideWidth,
-            height: 44,
-            backgroundColor: isOnline ? 'rgba(76, 175, 80, 0.2)' : '#333333',
-            borderRadius: 22,
-            justifyContent: 'center',
-            marginRight: 15,
-            borderWidth: 1,
-            borderColor: isOnline ? '#4CAF50' : '#555555',
-            overflow: 'hidden',
-        }}>
-            <Text style={{
-                position: 'absolute',
-                width: '100%',
-                textAlign: 'center',
-                color: isOnline ? '#4CAF50' : '#AAAAAA',
-                fontWeight: 'bold',
-                fontSize: 13,
-                paddingLeft: isOnline ? 0 : 25,
-                paddingRight: isOnline ? 25 : 0,
-            }}>
-                {loading ? 'Bekleyin...' : (isOnline ? 'Online' : 'Kaydır & Aç')}
-            </Text>
-            <Animated.View
-                {...panResponder.panHandlers}
-                style={{
-                    height: 40,
-                    width: thumbWidth,
-                    backgroundColor: isOnline ? '#4CAF50' : '#FFFFFF',
-                    borderRadius: 20,
-                    position: 'absolute',
-                    left: 1,
-                    transform: [{ translateX: pan }],
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    shadowColor: '#000',
-                    shadowOffset: { width: 0, height: 2 },
-                    shadowOpacity: 0.3,
-                    shadowRadius: 3,
-                    elevation: 5,
-                }}
-            >
-                <Text style={{ fontSize: 18 }}>{isOnline ? '🚙' : '⭕'}</Text>
-            </Animated.View>
-        </View>
-    );
-};
 
 interface DriverDashboardProps {
     onLogout?: () => void;
@@ -1316,252 +1211,41 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
         );
     };
 
-    const renderKazanc = () => {
-        const approvedReservations = reservations.filter(r => r.status === 'Onaylandı');
-        const completedInstantRides = activeInstantRides.filter(r => r.status === 'completed');
-
-        const intercityEarnings = approvedReservations.reduce((sum, req) => {
-            const tempPrice = parseFloat(req.tripInfo?.price || '0');
-            return sum + (isNaN(tempPrice) ? 0 : tempPrice);
-        }, 0);
-
-        const instantEarnings = completedInstantRides.reduce((sum, ride) => {
-            const tempPrice = parseFloat(ride.price || '0');
-            return sum + (isNaN(tempPrice) ? 0 : tempPrice);
-        }, 0);
-
-        const totalEarnings = intercityEarnings + instantEarnings;
-
-        const combinedLedger = [
-            ...approvedReservations.map((req) => ({
-                id: `res-${req.id}`,
-                badge: 'Şehirler Arası',
-                title: `${req.tripInfo?.origin} ➔ ${req.tripInfo?.destination}`,
-                amount: parseFloat(req.tripInfo?.price || '0') || 0,
-                createdAt: req.createdAt || '',
-            })),
-            ...completedInstantRides.map((ride) => ({
-                id: `inst-${ride.id}`,
-                badge: 'Anlık Sürüş',
-                title: `${ride.origin || 'Konum'} ➔ ${ride.destination}`,
-                amount: parseFloat(ride.price || '0') || 0,
-                createdAt: ride.updatedAt || ride.createdAt || '',
-            })),
-        ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-        return (
-            <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-                <Text style={styles.sectionTitle}>💰 Kazanç Raporu</Text>
-
-                <View style={[styles.earningCard, { backgroundColor: '#FF9800', marginBottom: 14, width: '100%' }]}>
-                    <Text style={styles.earningLabel}>Toplam Brüt Kazanç (Sefer + Anlık Sürüş)</Text>
-                    <Text style={[styles.earningValue, { fontSize: 30 }]}>
-                        ₺ {totalEarnings.toLocaleString('tr-TR')}
-                    </Text>
-                </View>
-
-                <View style={styles.earningsGrid}>
-                    <View style={[styles.earningCard, { backgroundColor: '#263238' }]}>
-                        <Text style={styles.earningLabel}>Onaylı Sefer Bileti</Text>
-                        <Text style={styles.earningValue}>
-                            {approvedReservations.length} (₺{intercityEarnings.toLocaleString('tr-TR')})
-                        </Text>
-                    </View>
-                    <View style={[styles.earningCard, { backgroundColor: '#1B2E20' }]}>
-                        <Text style={styles.earningLabel}>Anlık Sürüş</Text>
-                        <Text style={styles.earningValue}>
-                            {completedInstantRides.length} (₺{instantEarnings.toLocaleString('tr-TR')})
-                        </Text>
-                    </View>
-                </View>
-
-                <View style={styles.card}>
-                    <Text style={styles.subTitle}>Tüm Kazanç Hareketleri ({combinedLedger.length})</Text>
-                    {combinedLedger.length === 0 ? (
-                        <Text style={{ color: '#AAAAAA' }}>Henüz onaylanmış bilet veya tamamlanmış anlık sürüşünüz yok.</Text>
-                    ) : (
-                        combinedLedger.map((item) => (
-                            <View key={item.id} style={styles.historyItem}>
-                                <View style={{ flex: 1, marginRight: 10 }}>
-                                    <Text style={styles.historyRoute}>{item.title}</Text>
-                                    <Text style={{ color: '#9E9E9E', fontSize: 11, marginTop: 2 }}>
-                                        [{item.badge}] {item.createdAt ? new Date(item.createdAt).toLocaleDateString('tr-TR') : ''}
-                                    </Text>
-                                </View>
-                                <Text style={styles.historyAmount}>+ ₺{item.amount.toLocaleString('tr-TR')}</Text>
-                            </View>
-                        ))
-                    )}
-                </View>
-            </ScrollView>
+    const handleConfirmLogout = () => {
+        Alert.alert(
+            'Çıkış Yap',
+            'Hesabınızdan çıkış yapmak istediğinize emin misiniz?',
+            [
+                { text: 'İptal', style: 'cancel' },
+                {
+                    text: 'Çıkış Yap',
+                    style: 'destructive',
+                    onPress: async () => {
+                        try {
+                            const currentUser = auth.currentUser;
+                            if (locationSubRef.current) {
+                                locationSubRef.current.remove();
+                                locationSubRef.current = null;
+                            }
+                            if (currentUser && isOnlineRef.current) {
+                                isOnlineRef.current = false;
+                                await deleteDoc(doc(db, 'ActiveDrivers', currentUser.uid)).catch(
+                                    console.error
+                                );
+                            }
+                            await auth.signOut();
+                            if (onLogout) {
+                                onLogout();
+                            }
+                        } catch (error) {
+                            console.error('Çıkış yaparken hata:', error);
+                            Alert.alert('Hata', 'Çıkış işlemi başarısız oldu.');
+                        }
+                    },
+                },
+            ]
         );
     };
-
-    const renderProfil = () => (
-        <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-            <Text style={styles.sectionTitle}>👤 Sürücü Profili</Text>
-
-            <View style={[styles.card, { alignItems: 'center', paddingVertical: 30 }]}>
-                <View style={[styles.profileBadge, { width: 80, height: 80, borderRadius: 40, marginBottom: 16 }]}>
-                    <Text style={[styles.profileInitials, { fontSize: 32 }]}>
-                        {userData ? userData.fullName?.substring(0, 2).toUpperCase() : 'US'}
-                    </Text>
-                </View>
-                <Text style={{ color: '#FFFFFF', fontSize: 24, fontWeight: 'bold', marginBottom: 4 }}>
-                    {userData ? userData.fullName : 'Yükleniyor...'}
-                </Text>
-                <Text style={{ color: '#AAAAAA', fontSize: 16, marginBottom: 16 }}>
-                    @{userData ? userData.username : 'kullanici_adi'}
-                </Text>
-
-                <View style={styles.row}>
-                    <View style={{ alignItems: 'center', marginHorizontal: 20 }}>
-                        <Text style={{ color: '#FFFFFF', fontSize: 20, fontWeight: 'bold' }}>
-                            ⭐ {reviews.length > 0 ? (reviews.reduce((acc, curr) => acc + curr.rating, 0) / reviews.length).toFixed(1) : '5.0'}
-                        </Text>
-                        <Text style={{ color: '#AAAAAA', fontSize: 14 }}>Ortalama Puan</Text>
-                    </View>
-                    <View style={{ alignItems: 'center', marginHorizontal: 20 }}>
-                        <Text style={{ color: '#FFFFFF', fontSize: 20, fontWeight: 'bold' }}>{reviews.length}</Text>
-                        <Text style={{ color: '#AAAAAA', fontSize: 14 }}>Değerlendirme</Text>
-                    </View>
-                </View>
-            </View>
-
-            <View style={styles.card}>
-                <View style={[styles.row, { justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }]}>
-                    <Text style={[styles.subTitle, { marginBottom: 0 }]}>Hesap Bilgileri</Text>
-                    <TouchableOpacity onPress={() => setIsEditingProfile(!isEditingProfile)}>
-                        <Text style={{ color: '#FF9800', fontWeight: 'bold' }}>
-                            {isEditingProfile ? 'İptal Et' : 'Düzenle'}
-                        </Text>
-                    </TouchableOpacity>
-                </View>
-
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Ad Soyad</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editFullName}
-                            onChangeText={setEditFullName}
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>{userData ? userData.fullName : 'Yükleniyor...'}</Text>
-                    )}
-                </View>
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Kullanıcı Adı</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editUsername}
-                            onChangeText={setEditUsername}
-                            autoCapitalize="none"
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>@{userData ? userData.username : 'kullanici_adi'}</Text>
-                    )}
-                </View>
-                <View style={[styles.historyItem, { borderBottomWidth: isEditingProfile ? 0 : 1 }]}>
-                    <Text style={{ color: '#AAAAAA' }}>Telefon</Text>
-                    {isEditingProfile ? (
-                        <TextInput
-                            style={[styles.input, { flex: 1, marginLeft: 16, marginBottom: 0, padding: 8 }]}
-                            value={editPhone}
-                            onChangeText={setEditPhone}
-                            keyboardType="phone-pad"
-                            placeholderTextColor="#AAAAAA"
-                        />
-                    ) : (
-                        <Text style={{ color: '#FFFFFF' }}>{userData ? userData.phone : 'Yükleniyor...'}</Text>
-                    )}
-                </View>
-                <View style={styles.historyItem}>
-                    <Text style={{ color: '#AAAAAA' }}>E-Posta</Text>
-                    <Text style={{ color: '#FFFFFF' }}>{userData ? userData.email : 'Yükleniyor...'}</Text>
-                </View>
-                <View style={styles.historyItem}>
-                    <Text style={{ color: '#AAAAAA' }}>Rol</Text>
-                    <Text style={{ color: '#FF9800', fontWeight: 'bold' }}>{userData ? userData.role : 'Sürücü'}</Text>
-                </View>
-
-                {isEditingProfile && (
-                    <TouchableOpacity
-                        style={[styles.primaryButton, { marginTop: 16 }]}
-                        onPress={handleUpdateProfile}
-                        disabled={updatingProfile}
-                    >
-                        {updatingProfile ? <ActivityIndicator color="#FFFFFF" /> : <Text style={styles.primaryButtonText}>Kaydet</Text>}
-                    </TouchableOpacity>
-                )}
-            </View>
-
-            <View style={styles.card}>
-                <Text style={styles.subTitle}>Son Değerlendirmeler</Text>
-                {reviews.length === 0 ? (
-                    <Text style={{ color: '#AAAAAA' }}>Henüz bir değerlendirme almadınız.</Text>
-                ) : (
-                    reviews.slice(0, 5).map((rev) => (
-                        <View key={rev.id} style={{ borderBottomWidth: 1, borderBottomColor: '#333', paddingVertical: 12 }}>
-                            <View style={[styles.row, { justifyContent: 'space-between', marginBottom: 6 }]}>
-                                <Text style={{ color: '#FFF', fontWeight: 'bold' }}>{rev.passengerName}</Text>
-                                <Text style={{ color: '#FFC107' }}>
-                                    {[...Array(5)].map((_, i) => (i < rev.rating ? '★' : '☆')).join('')}
-                                </Text>
-                            </View>
-                            {rev.comment ? (
-                                <Text style={{ color: '#AAAAAA', fontStyle: 'italic', marginBottom: 6 }}>"{rev.comment}"</Text>
-                            ) : null}
-                            <Text style={{ color: '#666', fontSize: 12 }}>
-                                {new Date(rev.createdAt).toLocaleDateString('tr-TR')}
-                            </Text>
-                        </View>
-                    ))
-                )}
-            </View>
-
-            <TouchableOpacity
-                style={[styles.dangerButtonOutline, { marginTop: 20, paddingVertical: 16 }]}
-                activeOpacity={0.8}
-                onPress={() => {
-                    Alert.alert(
-                        "Çıkış Yap",
-                        "Hesabınızdan çıkış yapmak istediğinize emin misiniz?",
-                        [
-                            { text: "İptal", style: "cancel" },
-                            {
-                                text: "Çıkış Yap", style: "destructive", onPress: async () => {
-                                    try {
-                                        const currentUser = auth.currentUser;
-                                        if (locationSubRef.current) {
-                                            locationSubRef.current.remove();
-                                            locationSubRef.current = null;
-                                        }
-                                        if (currentUser && isOnlineRef.current) {
-                                            isOnlineRef.current = false;
-                                            await deleteDoc(doc(db, 'ActiveDrivers', currentUser.uid)).catch(console.error);
-                                        }
-                                        await auth.signOut();
-                                        if (onLogout) {
-                                            onLogout();
-                                        }
-                                    } catch (error) {
-                                        console.error("Çıkış yaparken hata:", error);
-                                        Alert.alert("Hata", "Çıkış işlemi başarısız oldu.");
-                                    }
-                                }
-                            }
-                        ]
-                    );
-                }}
-            >
-                <Text style={[styles.dangerButtonText, { fontSize: 16 }]}>Çıkış Yap</Text>
-            </TouchableOpacity>
-        </ScrollView>
-    );
 
     return (
         <SafeAreaView style={styles.container}>
@@ -1600,8 +1284,32 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                 )}
                 {activeTab === 'Talepler' && renderTalepler()}
                 {activeTab === 'Harita' && renderHarita()}
-                {activeTab === 'Kazanc' && renderKazanc()}
-                {activeTab === 'Profil' && renderProfil()}
+                {activeTab === 'Kazanc' && (
+                    <DriverEarningsSection
+                        reservations={reservations}
+                        activeInstantRides={activeInstantRides}
+                    />
+                )}
+                {activeTab === 'Profil' && (
+                    <UserProfileSection
+                        title="👤 Sürücü Profili"
+                        defaultRoleLabel="Sürücü"
+                        userData={userData}
+                        reviews={reviews}
+                        showReviewsSection={true}
+                        isEditingProfile={isEditingProfile}
+                        editFullName={editFullName}
+                        editUsername={editUsername}
+                        editPhone={editPhone}
+                        updatingProfile={updatingProfile}
+                        onToggleEdit={() => setIsEditingProfile(!isEditingProfile)}
+                        onChangeFullName={setEditFullName}
+                        onChangeUsername={setEditUsername}
+                        onChangePhone={setEditPhone}
+                        onSaveProfile={handleUpdateProfile}
+                        onConfirmLogout={handleConfirmLogout}
+                    />
+                )}
             </View>
 
             {/* Gelen Anlık Sürüş İsteği Modalı */}
