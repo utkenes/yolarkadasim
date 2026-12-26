@@ -84,7 +84,7 @@ export const getCityCoordinates = (cityName: string): GeoPoint | null => {
  * Çift yönlü gerçekçi Türkiye karayolu bağlantı kenarları [ŞehirA, ŞehirB, KarayoluKm].
  * Her kenar için KarayoluKm >= HaversineKm koşulu sağlanır; böylece A* sezgiseli %100 admissible & consistent olur.
  */
-const HIGHWAY_EDGES: Array<[string, string, number]> = [
+const HIGHWAY_EDGES: [string, string, number][] = [
     ["İstanbul", "Kocaeli", 104],
     ["İstanbul", "Bursa", 154],
     ["Kocaeli", "Sakarya", 48],

@@ -195,7 +195,7 @@ export default function UserProfileSection({
                                     </Text>
                                 </View>
                                 {rev.comment ? (
-                                    <Text style={styles.reviewComment}>"{rev.comment}"</Text>
+                                    <Text style={styles.reviewComment}>{`"${rev.comment}"`}</Text>
                                 ) : null}
                                 <Text style={{ color: '#666', fontSize: 12 }}>
                                     {new Date(rev.createdAt).toLocaleDateString('tr-TR')}

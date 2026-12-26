@@ -19,7 +19,7 @@ export default function AStarComparisonCard({ origin, destination }: AStarCompar
         return result;
     }, [origin, destination]);
 
-    const coordinates = comparison?.aStar.coordinates ?? [];
+    const coordinates = useMemo(() => comparison?.aStar.coordinates ?? [], [comparison]);
     const roadGeometry = useRoadGeometry(coordinates, showMapPreview && coordinates.length >= 2);
 
     const initialRegion = useMemo(() => {

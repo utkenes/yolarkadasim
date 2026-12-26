@@ -245,7 +245,7 @@ export function DriverProfileModal({
                                                 </View>
                                                 {rev.comment ? (
                                                     <Text style={styles.reviewComment}>
-                                                        "{rev.comment}"
+                                                        {`"${rev.comment}"`}
                                                     </Text>
                                                 ) : null}
                                                 <Text style={{ color: '#666', fontSize: 11 }}>

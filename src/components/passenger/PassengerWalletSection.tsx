@@ -120,7 +120,7 @@ export default function PassengerWalletSection({
             <View style={styles.card}>
                 {displayTransactions.length === 0 ? (
                     <Text style={{ color: '#AAAAAA' }}>
-                        Henüz cüzdan hareketiniz bulunmuyor. Üstteki "+ Bakiye Yükle" butonuyla bakiye ekleyebilirsiniz.
+                        {'Henüz cüzdan hareketiniz bulunmuyor. Üstteki "+ Bakiye Yükle" butonuyla bakiye ekleyebilirsiniz.'}
                     </Text>
                 ) : (
                     displayTransactions.map((tx) => {

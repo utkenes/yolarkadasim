@@ -536,7 +536,7 @@ export const calculateCorridorShapleyBreakdown = (
     passengerOrigin: string,
     passengerDestination: string,
     vehicleType = 'Sedan',
-    existingBookings: Array<{ origin: string; destination: string }> = [],
+    existingBookings: { origin: string; destination: string }[] = [],
     baseDriverFullPriceTL?: number
 ): CorridorShapleyBreakdown | null => {
     const startIdx = fullRoute.indexOf(passengerOrigin);

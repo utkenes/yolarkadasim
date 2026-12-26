@@ -271,7 +271,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 getDocs(query(collection(db, 'Reservations'), where('status', '==', 'Onaylandı'))),
             ]);
 
-            const bookingsByTrip: Record<string, Array<{ origin: string; destination: string }>> = {};
+            const bookingsByTrip: Record<string, { origin: string; destination: string }[]> = {};
             approvedResSnap.forEach((rDoc) => {
                 const rData = rDoc.data();
                 if (rData.tripId && rData.tripInfo?.origin && rData.tripInfo?.destination) {
@@ -1222,7 +1222,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     <ActivityIndicator size="large" color="#FF9800" />
                     <Text style={{ color: '#FFF', marginTop: 10 }}>Konum Bekleniyor...</Text>
                     <Text style={{ color: '#AAAAAA', fontSize: 12, textAlign: 'center', marginTop: 6 }}>
-                        GPS kapalıysa üstteki "🧪 Demo Filo" butonuyla harita ve Macar algoritmasını hemen test edebilirsiniz.
+                        {'GPS kapalıysa üstteki "🧪 Demo Filo" butonuyla harita ve Macar algoritmasını hemen test edebilirsiniz.'}
                     </Text>
                 </View>
             )}

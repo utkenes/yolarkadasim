@@ -121,7 +121,7 @@ export const fetchRoadPolyline = async (
         }
         const data = await res.json();
         const route = data?.routes?.[0];
-        const rawCoords: Array<[number, number]> | undefined = route?.geometry?.coordinates;
+        const rawCoords: [number, number][] | undefined = route?.geometry?.coordinates;
 
         if (!Array.isArray(rawCoords) || rawCoords.length < 2) {
             throw new Error('Invalid OSRM geometry');
@@ -205,7 +205,7 @@ export const useRoadGeometry = (
         return () => {
             cancelled = true;
         };
-    }, [key, enabled]);
+    }, [fallbackResult, waypoints, key, enabled]);
 
     return resolved;
 };
