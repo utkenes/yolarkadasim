@@ -1,5 +1,15 @@
 # 🚙 Yol Arkadaşım — Zaman Pencereli Çok Kısıtlı Rota Optimizasyonu (PDPTW), Evrimsel Algoritmalar ve Oyun Teorisi Tabanlı Paylaşımlı Yolculuk Platformu
 
+![React Native](https://img.shields.io/badge/Mobile-React%20Native%200.81%20%7C%20Expo%2054-FF9800?logo=expo&logoColor=white)
+![TypeScript](https://img.shields.io/badge/Language-TypeScript%205.9-3178C6?logo=typescript&logoColor=white)
+![PDPTW Solvers](https://img.shields.io/badge/PDPTW%20Solvers-NN%20%7C%202--Opt%20%7C%20SA%20%7C%20ACO%20%7C%20OX1--GA-10B981)
+![Graph & Game Theory](https://img.shields.io/badge/Algorithms-A*%20%7C%20Kuhn--Munkres%20%7C%20Shapley%202%5Ek-7C3AED)
+![Tests](https://img.shields.io/badge/Verification-15%2F15%20Unit%20Tests%20%7C%200%20Lint-16A34A)
+
+<p align="center">
+  <img src="./docs/assets/yolarkadasim_showcase.png" alt="YolArkadaşım Gerçek Mobil Uygulama Ekran Görüntüleri" width="100%" />
+</p>
+
 **Yol Arkadaşım**, hem **şehirler arası koridor bazlı koltuk paylaşımını** hem de **harita tabanlı gerçek zamanlı anlık sürüş eşleştirmesini** tek bir mobil mimaride birleştiren, React Native (Expo) ve Firebase tabanlı akıllı ulaşım platformudur.
 
 Proje; klasik yolculuk paylaşımı uygulamalarından farklı olarak **Zaman Pencereli, Önce-Al-Sonra-Bırak ve Kapasite Kısıtlı Gezgin Satıcı Problemi (PDPTW)** için **5 farklı optimizasyon algoritmasını (`Greedy-NN`, `Croes 2-Opt`, `Simulated Annealing`, `OX1 Genetik Algoritma`, `Elitist ACO`)**, **Haversine sezgiselli `A*` en kısa yol aramasını**, **Kuhn-Munkres (Macar Algoritması) optimal sürücü–yolcu eşleştirmesini**, **Kooperatif Oyun Teorisi (Shapley Değeri) adil ücret bölüşümünü**, **OSRM gerçek karayolu geometrisini** ve **gerçek zamanlı Sürücü–Yolcu mesajlaşma & canlı ETA simülasyonunu** sunar.
