@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import MapView, { Marker, Polyline } from 'react-native-maps';
+import BasePoolV2BenchmarkView from './BasePoolV2BenchmarkView';
 import {
     benchmarkPDTSP,
     calculateShapleyFares,
@@ -26,6 +27,7 @@ export default function TspBenchmarkLab({
     vehicleType = 'Sedan',
     liveInstantRides = [],
 }: TspBenchmarkLabProps) {
+    const [labMode, setLabMode] = useState<'pdptw' | 'base_pool_v2'>('base_pool_v2');
     const [selectedScenarioId, setSelectedScenarioId] = useState<string>(
         PRESET_PDTSP_SCENARIOS[0].id
     );
@@ -199,6 +201,74 @@ export default function TspBenchmarkLab({
 
     return (
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            {/* Üst Mod Anahtarı: Base Pool Matching Engine v2 (8 Senaryo) vs Tek Araç PDPTW (5 Çözücü) */}
+            <View
+                style={{
+                    flexDirection: 'row',
+                    gap: 8,
+                    marginBottom: 14,
+                    backgroundColor: '#161920',
+                    padding: 4,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: 'rgba(255, 255, 255, 0.08)',
+                }}
+            >
+                <Pressable
+                    style={{
+                        flex: 1,
+                        minHeight: 36,
+                        borderRadius: 6,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor:
+                            labMode === 'base_pool_v2' ? 'rgba(0, 230, 118, 0.16)' : 'transparent',
+                        borderWidth: labMode === 'base_pool_v2' ? 1 : 0,
+                        borderColor: '#00E676',
+                    }}
+                    onPress={() => setLabMode('base_pool_v2')}
+                >
+                    <Text
+                        style={{
+                            color: labMode === 'base_pool_v2' ? '#00E676' : '#9AA3B2',
+                            fontSize: 12,
+                            fontWeight: '700',
+                        }}
+                    >
+                        Base Pool v2 (8 Senaryo)
+                    </Text>
+                </Pressable>
+
+                <Pressable
+                    style={{
+                        flex: 1,
+                        minHeight: 36,
+                        borderRadius: 6,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor:
+                            labMode === 'pdptw' ? 'rgba(255, 152, 0, 0.16)' : 'transparent',
+                        borderWidth: labMode === 'pdptw' ? 1 : 0,
+                        borderColor: '#FF9800',
+                    }}
+                    onPress={() => setLabMode('pdptw')}
+                >
+                    <Text
+                        style={{
+                            color: labMode === 'pdptw' ? '#FF9800' : '#9AA3B2',
+                            fontSize: 12,
+                            fontWeight: '700',
+                        }}
+                    >
+                        PDPTW (5 Çözücü)
+                    </Text>
+                </Pressable>
+            </View>
+
+            {labMode === 'base_pool_v2' ? (
+                <BasePoolV2BenchmarkView />
+            ) : (
+                <>
             <View style={styles.titleHeader}>
                 <View style={{ flex: 1 }}>
                     <Text style={styles.sectionTitle}>⚡ PDPTW & Oyun Teorisi Lab</Text>
@@ -736,6 +806,8 @@ export default function TspBenchmarkLab({
                     </Text>
                 </View>
             </View>
+                </>
+            )}
         </ScrollView>
     );
 }

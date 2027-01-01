@@ -3,11 +3,30 @@ import { GeoPoint, haversineDistanceKm } from '../algorithms/geoGraph';
 
 export type GeometrySource = 'osrm' | 'curved-fallback';
 
+export type RoadClassType = 'dense_urban' | 'arterial' | 'ring_road' | 'highway';
+
+export interface RoadStepSegmentMeta {
+    startCoord: GeoPoint;
+    endCoord: GeoPoint;
+    distanceKm: number;
+    durationMinutes: number;
+    speedKmh: number;
+    roadClass: RoadClassType;
+    roadName?: string;
+}
+
 export interface RoadGeometryResult {
     coordinates: GeoPoint[];
     source: GeometrySource;
     roadDistanceKm?: number;
     durationMinutes?: number;
+    stepsMeta?: RoadStepSegmentMeta[];
+}
+
+export interface OsrmTableMatrixResult {
+    distanceKm: number[][];
+    durationMinutes: number[][];
+    source: 'osrm-table';
 }
 
 export interface PolylineInterpolation {
@@ -109,7 +128,7 @@ export const fetchRoadPolyline = async (
     const coordQuery = waypoints
         .map((p) => `${p.longitude.toFixed(5)},${p.latitude.toFixed(5)}`)
         .join(';');
-    const url = `https://router.project-osrm.org/route/v1/driving/${coordQuery}?overview=full&geometries=geojson`;
+    const url = `https://router.project-osrm.org/route/v1/driving/${coordQuery}?overview=full&geometries=geojson&steps=true`;
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -131,6 +150,35 @@ export const fetchRoadPolyline = async (
             rawCoords.map(([lng, lat]) => ({ latitude: lat, longitude: lng }))
         );
 
+        const stepsMeta: RoadStepSegmentMeta[] = [];
+        if (Array.isArray(route?.legs)) {
+            for (const leg of route.legs) {
+                if (!Array.isArray(leg?.steps)) continue;
+                for (const st of leg.steps) {
+                    const stCoords: [number, number][] | undefined = st?.geometry?.coordinates;
+                    const distM = typeof st?.distance === 'number' ? st.distance : 0;
+                    const durS = typeof st?.duration === 'number' ? st.duration : 0;
+                    if (!Array.isArray(stCoords) || stCoords.length < 2 || distM < 15) continue;
+                    const distKm = distM / 1000;
+                    const durMin = Math.max(0.05, durS / 60);
+                    const speedKmh = Math.min(130, Math.max(12, (distKm / durMin) * 60));
+                    const refStr = typeof st?.ref === 'string' ? st.ref.toUpperCase() : '';
+                    const roadClass = classifyRoadSegmentBySpeedAndRef(speedKmh, refStr);
+                    const first = stCoords[0];
+                    const last = stCoords[stCoords.length - 1];
+                    stepsMeta.push({
+                        startCoord: { latitude: first[1], longitude: first[0] },
+                        endCoord: { latitude: last[1], longitude: last[0] },
+                        distanceKm: Number(distKm.toFixed(3)),
+                        durationMinutes: Number(durMin.toFixed(2)),
+                        speedKmh: Number(speedKmh.toFixed(1)),
+                        roadClass,
+                        roadName: typeof st?.name === 'string' ? st.name : undefined,
+                    });
+                }
+            }
+        }
+
         const result: RoadGeometryResult = {
             coordinates: mapped,
             source: 'osrm',
@@ -142,6 +190,7 @@ export const fetchRoadPolyline = async (
                 typeof route.duration === 'number'
                     ? Math.max(1, Math.round(route.duration / 60))
                     : undefined,
+            stepsMeta: stepsMeta.length > 0 ? stepsMeta : undefined,
         };
 
         if (geometryCache.size >= MAX_CACHE_ENTRIES) {
@@ -291,4 +340,99 @@ export const interpolateAlongPolyline = (
         remainingKm: 0,
         totalKm: Number(totalKm.toFixed(2)),
     };
+};
+
+const tableMatrixCache = new Map<string, OsrmTableMatrixResult>();
+const MAX_TABLE_CACHE_ENTRIES = 60;
+
+export const classifyRoadSegmentBySpeedAndRef = (
+    speedKmh: number,
+    roadRef = ''
+): RoadClassType => {
+    if (roadRef.startsWith('O-') || roadRef.startsWith('E') || speedKmh >= 80) {
+        return 'highway';
+    }
+    if (roadRef.startsWith('D') || speedKmh >= 55) {
+        return 'ring_road';
+    }
+    if (speedKmh >= 32) {
+        return 'arterial';
+    }
+    return 'dense_urban';
+};
+
+/**
+ * OSRM Table API (/table/v1/driving/) üzerinden N nokta arasındaki N x N ASİMETRİK
+ * gerçek karayolu mesafesi (km) ve sürüş süresi (dk) matrisini tek HTTP isteğiyle çeker.
+ */
+export const fetchOsrmTableMatrix = async (
+    points: GeoPoint[],
+    timeoutMs = 3500
+): Promise<OsrmTableMatrixResult | null> => {
+    if (points.length < 2) return null;
+
+    const key = buildCacheKey(points);
+    const cached = tableMatrixCache.get(key);
+    if (cached) return cached;
+
+    const coordQuery = points
+        .map((p) => `${p.longitude.toFixed(5)},${p.latitude.toFixed(5)}`)
+        .join(';');
+    const url = `https://router.project-osrm.org/table/v1/driving/${coordQuery}?annotations=distance,duration`;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+        const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
+        if (!res.ok) return null;
+        const data = await res.json();
+        const rawDist: (number | null)[][] | undefined = data?.distances;
+        const rawDur: (number | null)[][] | undefined = data?.durations;
+
+        if (
+            !Array.isArray(rawDist) ||
+            !Array.isArray(rawDur) ||
+            rawDist.length !== points.length ||
+            rawDur.length !== points.length
+        ) {
+            return null;
+        }
+
+        const n = points.length;
+        const distanceKm: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+        const durationMinutes: number[][] = Array.from({ length: n }, () =>
+            new Array<number>(n).fill(0)
+        );
+
+        for (let r = 0; r < n; r++) {
+            for (let c = 0; c < n; c++) {
+                if (r === c) continue;
+                const dMeters = rawDist[r]?.[c];
+                const tSeconds = rawDur[r]?.[c];
+                if (typeof dMeters !== 'number' || typeof tSeconds !== 'number') {
+                    return null;
+                }
+                distanceKm[r][c] = Number((dMeters / 1000).toFixed(3));
+                durationMinutes[r][c] = Number(Math.max(0.2, tSeconds / 60).toFixed(2));
+            }
+        }
+
+        const result: OsrmTableMatrixResult = {
+            distanceKm,
+            durationMinutes,
+            source: 'osrm-table',
+        };
+
+        if (tableMatrixCache.size >= MAX_TABLE_CACHE_ENTRIES) {
+            const oldest = tableMatrixCache.keys().next().value;
+            if (oldest) tableMatrixCache.delete(oldest);
+        }
+        tableMatrixCache.set(key, result);
+        return result;
+    } catch {
+        return null;
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
 };

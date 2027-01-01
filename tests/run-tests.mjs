@@ -18,6 +18,7 @@ try {
         [
             tscCli,
             path.join(rootDir, 'tests', 'algorithms.test.ts'),
+            path.join(rootDir, 'tests', 'basePoolEngineV2.test.ts'),
             '--outDir',
             outDir,
             '--rootDir',
@@ -34,7 +35,11 @@ try {
 
     execFileSync(
         process.execPath,
-        ['--test', path.join(outDir, 'tests', 'algorithms.test.js')],
+        [
+            '--test',
+            path.join(outDir, 'tests', 'algorithms.test.js'),
+            path.join(outDir, 'tests', 'basePoolEngineV2.test.js'),
+        ],
         { stdio: 'inherit', cwd: rootDir }
     );
 } finally {

@@ -8,6 +8,7 @@ import {
     KeyboardAvoidingView,
     Modal,
     Platform,
+    Pressable,
     SafeAreaView,
     ScrollView,
     StyleSheet,
@@ -21,6 +22,7 @@ import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 import TspBenchmarkLab from '../components/algorithms/TspBenchmarkLab';
 import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
 import DriverEarningsSection from '../components/driver/DriverEarningsSection';
+import DriverSharedPoolsPanel from '../components/driver/DriverSharedPoolsPanel';
 import SwipeToggle from '../components/driver/SwipeToggle';
 import UserProfileSection from '../components/profile/UserProfileSection';
 import { auth, db } from '../config/firebase';
@@ -28,6 +30,11 @@ import {
     interpolateAlongPolyline,
     useRoadGeometry,
 } from '../services/roadGeometryService';
+import {
+    advanceSharedPoolStopByDriver,
+    SharedRidePoolRecord,
+    subscribeToActiveSharedPools,
+} from '../services/sharedPoolService';
 import { calculateSuggestedPrice } from '../utils/pricing';
 import { calculateRoute, CITY_NAMES } from '../utils/routing';
 
@@ -63,6 +70,12 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const [isOnline, setIsOnline] = useState(false);
     const [currentLocation, setCurrentLocation] = useState<Location.LocationObject | null>(null);
     const [locationSubscription, setLocationSubscription] = useState<Location.LocationSubscription | null>(null);
+    const [activeSharedPools, setActiveSharedPools] = useState<SharedRidePoolRecord[]>([]);
+
+    useEffect(() => {
+        const unsubPools = subscribeToActiveSharedPools(setActiveSharedPools);
+        return () => unsubPools();
+    }, []);
     const [incomingRide, setIncomingRide] = useState<any>(null);
     const [activeInstantRides, setActiveInstantRides] = useState<any[]>([]);
     const [chatTarget, setChatTarget] = useState<ChatContextTarget | null>(null);
@@ -274,6 +287,38 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
     const driverApproachState = useMemo(
         () => interpolateAlongPolyline(driverPickupGeometry.coordinates, approachProgress),
         [driverPickupGeometry.coordinates, approachProgress]
+    );
+
+    const currentDriverUid = auth.currentUser?.uid || '';
+    const assignedSharedPool = useMemo(
+        () =>
+            activeSharedPools.find(
+                (p) => currentDriverUid !== '' && p.driverId === currentDriverUid
+            ) ?? null,
+        [activeSharedPools, currentDriverUid]
+    );
+
+    const assignedPoolWaypoints = useMemo(() => {
+        if (!assignedSharedPool || !assignedSharedPool.orderedSteps) return [];
+        const pts = assignedSharedPool.orderedSteps.map((st) => ({
+            latitude: st.latitude,
+            longitude: st.longitude,
+        }));
+        if (currentLocation) {
+            return [
+                {
+                    latitude: currentLocation.coords.latitude,
+                    longitude: currentLocation.coords.longitude,
+                },
+                ...pts,
+            ];
+        }
+        return pts;
+    }, [assignedSharedPool, currentLocation]);
+
+    const assignedPoolGeometry = useRoadGeometry(
+        assignedPoolWaypoints,
+        activeTab === 'Harita' && assignedPoolWaypoints.length >= 2
     );
 
     // Online/Offline Durumunu Değiştirme
@@ -968,6 +1013,23 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
 
     const renderTalepler = () => (
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            <DriverSharedPoolsPanel
+                driverId={currentDriverUid}
+                driverName={userData?.fullName || 'Sürücü'}
+                vehicleType={vehicle}
+                pools={activeSharedPools}
+                onFocusPoolOnMap={() => setActiveTab('Harita')}
+                onOpenPoolChat={(pool) =>
+                    setChatTarget({
+                        channelId: `pool_${pool.id}`,
+                        title: `Base Pool (${pool.requests.length} Yolcu · ${pool.totalVehicleDistanceKm} km)`,
+                        peerName: 'Havuz Yolcuları',
+                        currentUserRole: 'driver',
+                        currentUserName: userData?.fullName || 'Sürücü',
+                    })
+                }
+            />
+
             <Text style={styles.sectionTitle}>🔔 Anlık Sürüş Talepleri</Text>
 
             {activeInstantRides.length === 0 ? (
@@ -1056,19 +1118,83 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
             Math.round((driverApproachState.remainingKm / 34) * 60)
         );
 
+        const poolFirstStop = assignedSharedPool?.orderedSteps?.[0];
+        const mapCenterLat = currentLocation
+            ? currentLocation.coords.latitude
+            : poolFirstStop?.latitude ?? 39.865;
+        const mapCenterLng = currentLocation
+            ? currentLocation.coords.longitude
+            : poolFirstStop?.longitude ?? 33.485;
+        const nextPoolStep = assignedSharedPool
+            ? assignedSharedPool.orderedSteps[assignedSharedPool.currentStopCursor || 0]
+            : null;
+
         return (
             <View style={{ flex: 1 }}>
-                {currentLocation ? (
+                {currentLocation || assignedSharedPool ? (
                     <MapView
                         style={{ flex: 1 }}
                         initialRegion={{
-                            latitude: currentLocation.coords.latitude,
-                            longitude: currentLocation.coords.longitude,
-                            latitudeDelta: 0.05,
-                            longitudeDelta: 0.05,
+                            latitude: mapCenterLat,
+                            longitude: mapCenterLng,
+                            latitudeDelta: 0.06,
+                            longitudeDelta: 0.06,
                         }}
                         showsUserLocation={true}
                     >
+                        {/* Üstlenilen Çok Duraklı Base Pool OSRM Rotası ve Numaralı Duraklar */}
+                        {assignedSharedPool && assignedPoolGeometry.coordinates.length >= 2 && (
+                            <>
+                                <Polyline
+                                    coordinates={assignedPoolGeometry.coordinates}
+                                    strokeColor="#00E676"
+                                    strokeWidth={4.5}
+                                />
+                                {assignedSharedPool.orderedSteps.map((st, idx) => {
+                                    const done = idx < (assignedSharedPool.currentStopCursor || 0);
+                                    return (
+                                        <Marker
+                                            key={st.stopId}
+                                            coordinate={{
+                                                latitude: st.latitude,
+                                                longitude: st.longitude,
+                                            }}
+                                            title={`${st.sequenceNumber}. ${st.type === 'pickup' ? 'Alış' : 'İniş'} · ${st.passengerName}`}
+                                            description={st.label}
+                                        >
+                                            <View
+                                                style={{
+                                                    minWidth: 24,
+                                                    height: 24,
+                                                    paddingHorizontal: 6,
+                                                    borderRadius: 6,
+                                                    backgroundColor: done
+                                                        ? '#546E7A'
+                                                        : st.type === 'pickup'
+                                                          ? '#00C853'
+                                                          : '#FF9800',
+                                                    borderWidth: 1.5,
+                                                    borderColor: '#121417',
+                                                    justifyContent: 'center',
+                                                    alignItems: 'center',
+                                                }}
+                                            >
+                                                <Text
+                                                    style={{
+                                                        color: '#121417',
+                                                        fontSize: 11,
+                                                        fontWeight: '800',
+                                                        fontVariant: ['tabular-nums'],
+                                                    }}
+                                                >
+                                                    {st.sequenceNumber}
+                                                </Text>
+                                            </View>
+                                        </Marker>
+                                    );
+                                })}
+                            </>
+                        )}
                         {/* Sürücü -> Yolcu OSRM gerçek karayolu erişim Polyline çizgisi */}
                         {activeRide && driverPickupGeometry.coordinates.length >= 2 && (
                             <>
@@ -1133,6 +1259,107 @@ export default function DriverDashboardScreen({ onLogout }: DriverDashboardProps
                         {!isOnline && (
                             <Text style={{ color: '#AAAAAA', marginTop: 5 }}>Toplayabilmek için Online olmalısınız.</Text>
                         )}
+                    </View>
+                )}
+
+                {/* Üstlenilen Base Pool Adım Adım Durak Navigasyon Kartı */}
+                {assignedSharedPool && !activeRide && (
+                    <View style={styles.mapActionOverlay}>
+                        <View
+                            style={{
+                                flexDirection: 'row',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                marginBottom: 6,
+                            }}
+                        >
+                            <Text style={{ color: '#00E676', fontSize: 15, fontWeight: '700' }}>
+                                Base Pool Görevi ({assignedSharedPool.requests.length} Yolcu)
+                            </Text>
+                            <Text
+                                style={{
+                                    color: '#ECEFF4',
+                                    fontSize: 15,
+                                    fontWeight: '700',
+                                    fontVariant: ['tabular-nums'],
+                                }}
+                            >
+                                ₺{assignedSharedPool.totalPoolPayoutTL}
+                            </Text>
+                        </View>
+
+                        <Text style={{ color: '#B8C0CC', fontSize: 12, marginBottom: 10 }}>
+                            {nextPoolStep
+                                ? `Sıradaki Durak #${nextPoolStep.sequenceNumber}: ${nextPoolStep.type === 'pickup' ? 'Alış' : 'İniş'} · ${nextPoolStep.passengerName} (${nextPoolStep.label})`
+                                : 'Tüm ara duraklar tamamlandı'}
+                        </Text>
+
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                            <Pressable
+                                style={{
+                                    paddingHorizontal: 14,
+                                    minHeight: 40,
+                                    borderRadius: 8,
+                                    backgroundColor: 'rgba(30, 136, 229, 0.18)',
+                                    borderWidth: 1,
+                                    borderColor: '#42A5F5',
+                                    justifyContent: 'center',
+                                    alignItems: 'center',
+                                }}
+                                onPress={() =>
+                                    setChatTarget({
+                                        channelId: `pool_${assignedSharedPool.id}`,
+                                        title: `Base Pool (${assignedSharedPool.requests.length} Yolcu)`,
+                                        peerName: 'Havuz Yolcuları',
+                                        currentUserRole: 'driver',
+                                        currentUserName: userData?.fullName || 'Sürücü',
+                                    })
+                                }
+                            >
+                                <Text style={{ color: '#64B5F6', fontWeight: '700', fontSize: 12 }}>
+                                    Grup Sohbeti
+                                </Text>
+                            </Pressable>
+
+                            <Pressable
+                                style={{
+                                    flex: 1,
+                                    minHeight: 40,
+                                    borderRadius: 8,
+                                    backgroundColor: '#00E676',
+                                    justifyContent: 'center',
+                                    alignItems: 'center',
+                                    paddingHorizontal: 10,
+                                }}
+                                onPress={() => {
+                                    advanceSharedPoolStopByDriver(assignedSharedPool)
+                                        .then((res) => {
+                                            if (res.isCompleted) {
+                                                Alert.alert(
+                                                    'Havuz Tamamlandı',
+                                                    `₺${assignedSharedPool.totalPoolPayoutTL} havuz hakedişi cüzdanınıza aktarıldı.`
+                                                );
+                                            }
+                                        })
+                                        .catch((err) =>
+                                            Alert.alert('Hata', err?.message || 'Güncellenemedi.')
+                                        );
+                                }}
+                            >
+                                <Text
+                                    style={{
+                                        color: '#121417',
+                                        fontWeight: '700',
+                                        fontSize: 12,
+                                        fontVariant: ['tabular-nums'],
+                                    }}
+                                >
+                                    {nextPoolStep
+                                        ? `${nextPoolStep.sequenceNumber}. Durağı Tamamla`
+                                        : 'Havuzu Tamamla'}
+                                </Text>
+                            </Pressable>
+                        </View>
                     </View>
                 )}
 

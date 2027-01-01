@@ -5,6 +5,7 @@ import {
     View,
     TextInput,
     TouchableOpacity,
+    Pressable,
     ScrollView,
     SafeAreaView,
     Alert,
@@ -28,13 +29,19 @@ import {
 } from '../algorithms';
 import AStarComparisonCard from '../components/algorithms/AStarComparisonCard';
 import RideChatModal, { ChatContextTarget } from '../components/chat/RideChatModal';
+import BasePoolMapPanel from '../components/passenger/BasePoolMapPanel';
 import { DriverProfileModal, RatingReviewModal } from '../components/passenger/PassengerModals';
 import PassengerWalletSection from '../components/passenger/PassengerWalletSection';
 import UserProfileSection from '../components/profile/UserProfileSection';
 import {
+    buildCurvedCorridorPolyline,
     interpolateAlongPolyline,
     useRoadGeometry,
 } from '../services/roadGeometryService';
+import {
+    SharedRidePoolRecord,
+    subscribeToActiveSharedPools,
+} from '../services/sharedPoolService';
 
 import * as Location from 'expo-location';
 import MapView, { Marker, Polyline } from 'react-native-maps';
@@ -97,6 +104,15 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const [chatTarget, setChatTarget] = useState<ChatContextTarget | null>(null);
     const [approachSimRunning, setApproachSimRunning] = useState(false);
     const [approachProgress, setApproachProgress] = useState(0);
+    const [mapRideMode, setMapRideMode] = useState<'instant' | 'base_pool'>('instant');
+    const [activeSharedPools, setActiveSharedPools] = useState<SharedRidePoolRecord[]>([]);
+    const [poolSimRunning, setPoolSimRunning] = useState(false);
+    const [poolSimProgress, setPoolSimProgress] = useState(0);
+
+    useEffect(() => {
+        const unsub = subscribeToActiveSharedPools(setActiveSharedPools);
+        return () => unsub();
+    }, []);
 
     useEffect(() => {
         const user = auth.currentUser;
@@ -565,6 +581,52 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
     const liveApproachState = useMemo(
         () => interpolateAlongPolyline(driverApproachGeometry.coordinates, approachProgress),
         [driverApproachGeometry.coordinates, approachProgress]
+    );
+
+    const currentUid = auth.currentUser?.uid || '';
+    const myActiveBasePool = useMemo(
+        () =>
+            activeSharedPools.find(
+                (p) => currentUid !== '' && p.participantIds?.includes(currentUid)
+            ) ?? null,
+        [activeSharedPools, currentUid]
+    );
+
+    const activePoolWaypoints: GeoPoint[] = useMemo(() => {
+        if (!myActiveBasePool || !myActiveBasePool.orderedSteps) return [];
+        return myActiveBasePool.orderedSteps.map((st) => ({
+            latitude: st.latitude,
+            longitude: st.longitude,
+        }));
+    }, [myActiveBasePool]);
+
+    const activePoolRoadGeometry = useRoadGeometry(
+        activePoolWaypoints,
+        activeTab === 'Harita' && mapRideMode === 'base_pool' && activePoolWaypoints.length >= 2
+    );
+
+    useEffect(() => {
+        setPoolSimRunning(false);
+        setPoolSimProgress(0);
+    }, [myActiveBasePool?.id, myActiveBasePool?.orderedSteps?.length]);
+
+    useEffect(() => {
+        if (!poolSimRunning) return;
+        const timer = setInterval(() => {
+            setPoolSimProgress((prev) => {
+                if (prev >= 1) {
+                    setPoolSimRunning(false);
+                    return 1;
+                }
+                return Math.min(1, prev + 0.04);
+            });
+        }, 380);
+        return () => clearInterval(timer);
+    }, [poolSimRunning]);
+
+    const livePoolSimState = useMemo(
+        () => interpolateAlongPolyline(activePoolRoadGeometry.coordinates, poolSimProgress),
+        [activePoolRoadGeometry.coordinates, poolSimProgress]
     );
 
     const handleSmartHungarianMatch = () => {
@@ -1079,8 +1141,73 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
 
     const renderHarita = () => (
         <View style={{ flex: 1 }}>
-            {/* Üst Akıllı Eşleştirme (Hungarian / Min-Cost) Araç Çubuğu */}
-            {!currentInstantRide && (
+            {/* Sürüş Modu Geçiş Çubuğu: Anlık Çağrı vs Base Pool (Randevulu & Yol Üstü Paylaşımlı) */}
+            <View
+                style={{
+                    flexDirection: 'row',
+                    backgroundColor: '#161920',
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    gap: 8,
+                    borderBottomWidth: 1,
+                    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
+                }}
+            >
+                <Pressable
+                    style={{
+                        flex: 1,
+                        minHeight: 36,
+                        borderRadius: 6,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor:
+                            mapRideMode === 'instant' ? 'rgba(255, 152, 0, 0.18)' : '#1E222B',
+                        borderWidth: 1,
+                        borderColor:
+                            mapRideMode === 'instant' ? '#FF9800' : 'rgba(255, 255, 255, 0.08)',
+                    }}
+                    onPress={() => setMapRideMode('instant')}
+                >
+                    <Text
+                        style={{
+                            color: mapRideMode === 'instant' ? '#FF9800' : '#B8C0CC',
+                            fontSize: 12,
+                            fontWeight: '700',
+                        }}
+                    >
+                        Anlık Çağrı (Tekil)
+                    </Text>
+                </Pressable>
+
+                <Pressable
+                    style={{
+                        flex: 1,
+                        minHeight: 36,
+                        borderRadius: 6,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor:
+                            mapRideMode === 'base_pool' ? 'rgba(0, 230, 118, 0.16)' : '#1E222B',
+                        borderWidth: 1,
+                        borderColor:
+                            mapRideMode === 'base_pool' ? '#00E676' : 'rgba(255, 255, 255, 0.08)',
+                    }}
+                    onPress={() => setMapRideMode('base_pool')}
+                >
+                    <Text
+                        style={{
+                            color: mapRideMode === 'base_pool' ? '#00E676' : '#B8C0CC',
+                            fontSize: 12,
+                            fontWeight: '700',
+                        }}
+                    >
+                        Base Pool (Planlı{myActiveBasePool ? ' · Aktif' : ''})
+                    </Text>
+                </Pressable>
+            </View>
+
+            {/* Üst Akıllı Eşleştirme (Hungarian / Min-Cost) Araç Çubuğu — Yalnızca Anlık Çağrı Modunda */}
+            {mapRideMode === 'instant' && !currentInstantRide && (
                 <View style={styles.smartMatchTopBar}>
                     <TouchableOpacity
                         style={styles.smartMatchBtn}
@@ -1113,7 +1240,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                 </View>
             )}
 
-            {passengerLocation || demoFleetEnabled ? (
+            {passengerLocation || demoFleetEnabled || mapRideMode === 'base_pool' ? (
                 <MapView
                     style={{ flex: 1 }}
                     initialRegion={{
@@ -1124,7 +1251,8 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     }}
                     showsUserLocation={true}
                     onPress={(e) => {
-                        if (currentInstantRide) return;
+                        if (mapRideMode === 'instant' && currentInstantRide) return;
+                        if (mapRideMode === 'base_pool' && myActiveBasePool) return;
                         const coord = e.nativeEvent.coordinate;
                         setMapDestinationCoord(coord);
                         if (!mapDestination) {
@@ -1132,7 +1260,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         }
                     }}
                 >
-                    {/* Demo modunda konum izni yoksa merkez yolcu pini göster */}
+                    {/* Demo / Base Pool modunda konum izni yoksa merkez yolcu pini göster */}
                     {!passengerLocation && (
                         <Marker coordinate={baseCoord} title="Sizin Konumunuz">
                             <Text style={{ fontSize: 28 }}>🚶</Text>
@@ -1140,26 +1268,121 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                     )}
 
                     {/* Seçilen Hedef Noktası ve Yolcu -> Hedef OSRM Polyline */}
-                    {mapDestinationCoord && passengerDestGeometry.coordinates.length >= 2 && (
-                        <>
-                            <Polyline
-                                coordinates={passengerDestGeometry.coordinates}
-                                strokeColor="#FF9800"
-                                strokeWidth={3.5}
-                                lineDashPattern={[8, 5]}
-                            />
-                            <Marker
-                                coordinate={mapDestinationCoord}
-                                title={mapDestination || 'Seçilen Hedef'}
-                                description={`Tahmini Mesafe: ${dynamicInstantQuote.distanceKm} km`}
-                            >
-                                <Text style={{ fontSize: 28 }}>🏁</Text>
-                            </Marker>
-                        </>
-                    )}
+                    {(!myActiveBasePool || mapRideMode === 'instant') &&
+                        mapDestinationCoord &&
+                        passengerDestGeometry.coordinates.length >= 2 && (
+                            <>
+                                <Polyline
+                                    coordinates={passengerDestGeometry.coordinates}
+                                    strokeColor="#FF9800"
+                                    strokeWidth={3.5}
+                                    lineDashPattern={[8, 5]}
+                                />
+                                <Marker
+                                    coordinate={mapDestinationCoord}
+                                    title={mapDestination || 'Seçilen Hedef'}
+                                    description={`Tahmini Mesafe: ${dynamicInstantQuote.distanceKm} km`}
+                                >
+                                    <Text style={{ fontSize: 28 }}>🏁</Text>
+                                </Marker>
+                            </>
+                        )}
 
-                    {/* Eşleşen Sürücü -> Yolcu OSRM Erişim Polyline & Canlı Yaklaşan Araç */}
-                    {driverApproachGeometry.coordinates.length >= 2 && (
+                    {/* BASE POOL MODU: Haritadaki Açık Koridorlar ve Aktif Çok Duraklı Havuz Rotası */}
+                    {mapRideMode === 'base_pool' &&
+                        !myActiveBasePool &&
+                        activeSharedPools
+                            .filter(
+                                (p) =>
+                                    p.status === 'pooling_open' || p.status === 'pool_matched'
+                            )
+                            .slice(0, 5)
+                            .map((openPool) => {
+                                const pts = (openPool.orderedSteps || []).map((st) => ({
+                                    latitude: st.latitude,
+                                    longitude: st.longitude,
+                                }));
+                                if (pts.length < 2) return null;
+                                return (
+                                    <Polyline
+                                        key={`corridor_${openPool.id}`}
+                                        coordinates={buildCurvedCorridorPolyline(pts, 10)}
+                                        strokeColor="rgba(0, 230, 118, 0.55)"
+                                        strokeWidth={3}
+                                        lineDashPattern={[6, 4]}
+                                    />
+                                );
+                            })}
+
+                    {mapRideMode === 'base_pool' &&
+                        myActiveBasePool &&
+                        activePoolRoadGeometry.coordinates.length >= 2 && (
+                            <>
+                                <Polyline
+                                    coordinates={
+                                        poolSimProgress > 0 &&
+                                        livePoolSimState.remainingCoordinates.length >= 2
+                                            ? livePoolSimState.remainingCoordinates
+                                            : activePoolRoadGeometry.coordinates
+                                    }
+                                    strokeColor="#00E676"
+                                    strokeWidth={4.5}
+                                />
+                                {myActiveBasePool.orderedSteps.map((st) => (
+                                    <Marker
+                                        key={st.stopId}
+                                        coordinate={{
+                                            latitude: st.latitude,
+                                            longitude: st.longitude,
+                                        }}
+                                        title={`${st.sequenceNumber}. ${st.type === 'pickup' ? 'Alış' : 'İniş'} · ${st.passengerName}`}
+                                        description={`${st.label} (+${Math.round(st.arrivalMinute)} dk)`}
+                                    >
+                                        <View
+                                            style={{
+                                                minWidth: 24,
+                                                height: 24,
+                                                paddingHorizontal: 6,
+                                                borderRadius: 6,
+                                                backgroundColor:
+                                                    st.type === 'pickup' ? '#00C853' : '#FF9800',
+                                                borderWidth: 1.5,
+                                                borderColor: '#121417',
+                                                justifyContent: 'center',
+                                                alignItems: 'center',
+                                            }}
+                                        >
+                                            <Text
+                                                style={{
+                                                    color: '#121417',
+                                                    fontSize: 11,
+                                                    fontWeight: '800',
+                                                    fontVariant: ['tabular-nums'],
+                                                }}
+                                            >
+                                                {st.sequenceNumber}
+                                            </Text>
+                                        </View>
+                                    </Marker>
+                                ))}
+                                {poolSimProgress > 0 && (
+                                    <Marker
+                                        coordinate={livePoolSimState.position}
+                                        title="Paylaşımlı Havuz Aracı"
+                                        description={`Kalan Mesafe: ${livePoolSimState.remainingKm} km`}
+                                    >
+                                        <View style={[styles.driverMapPin, styles.driverMapPinSelected]}>
+                                            <Text style={{ fontSize: 14, color: '#121417', fontWeight: '800' }}>
+                                                POOL
+                                            </Text>
+                                        </View>
+                                    </Marker>
+                                )}
+                            </>
+                        )}
+
+                    {/* Eşleşen Sürücü -> Yolcu OSRM Erişim Polyline & Canlı Yaklaşan Araç (Anlık Mod) */}
+                    {mapRideMode === 'instant' && driverApproachGeometry.coordinates.length >= 2 && (
                         <Polyline
                             coordinates={
                                 approachProgress > 0 &&
@@ -1172,7 +1395,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         />
                     )}
 
-                    {approachProgress > 0 && (
+                    {mapRideMode === 'instant' && approachProgress > 0 && (
                         <Marker
                             coordinate={liveApproachState.position}
                             title="Yaklaşan Sürücü"
@@ -1188,7 +1411,8 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         </Marker>
                     )}
 
-                    {displayedMapDrivers.map((driver) => {
+                    {mapRideMode === 'instant' &&
+                        displayedMapDrivers.map((driver) => {
                         const isSelected = selectedMapDriver?.driverId === driver.driverId;
                         if (isSelected && approachProgress > 0) return null;
                         return (
@@ -1228,7 +1452,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             )}
 
             {/* Anlık Sürüş Durumu Kutusu + Canlı Sohbet & ETA Yaklaşım Simülasyonu */}
-            {currentInstantRide && (
+            {mapRideMode === 'instant' && currentInstantRide && (
                 <View style={styles.rideStatusOverlay}>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
                         <Text style={styles.rideStatusTitle}>Anlık Sürüş Durumu</Text>
@@ -1319,7 +1543,7 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
             )}
 
             {/* Sürücü Seçildiğinde Çıkan Seçenek Kutusu */}
-            {selectedMapDriver && !currentInstantRide && (
+            {mapRideMode === 'instant' && selectedMapDriver && !currentInstantRide && (
                 <View style={styles.mapActionOverlay}>
                     {matchingSummary && (
                         <View style={styles.matchingBanner}>
@@ -1441,6 +1665,42 @@ export default function PassengerDashboardScreen({ onLogout }: PassengerDashboar
                         </TouchableOpacity>
                     </View>
                 </View>
+            )}
+
+            {/* BASE POOL (Planlı & Yol Üstü Paylaşımlı) Alt Çekmecesi */}
+            {mapRideMode === 'base_pool' && (
+                <BasePoolMapPanel
+                    passengerId={currentUid || 'guest'}
+                    passengerName={userData?.fullName || 'Yolcu'}
+                    baseCoord={baseCoord}
+                    destinationLabel={mapDestination}
+                    destinationCoord={mapDestinationCoord}
+                    resolvedDestinationCoord={resolvedDestinationCoord}
+                    onChangeDestination={(label, coord) => {
+                        setMapDestination(label);
+                        if (coord) setMapDestinationCoord(coord);
+                    }}
+                    activePools={activeSharedPools}
+                    myActivePool={myActiveBasePool}
+                    poolSimRunning={poolSimRunning}
+                    poolSimProgress={poolSimProgress}
+                    poolRemainingKm={livePoolSimState.remainingKm}
+                    onTogglePoolSim={() => {
+                        if (!poolSimRunning && poolSimProgress >= 1) {
+                            setPoolSimProgress(0);
+                        }
+                        setPoolSimRunning((prev) => !prev);
+                    }}
+                    onOpenPoolChat={(pool) =>
+                        setChatTarget({
+                            channelId: `pool_${pool.id}`,
+                            title: `Base Pool (${pool.requests.length} Yolcu · ${pool.totalVehicleDistanceKm} km)`,
+                            peerName: pool.driverName || 'Havuz Grubu',
+                            currentUserRole: 'passenger',
+                            currentUserName: userData?.fullName || 'Yolcu',
+                        })
+                    }
+                />
             )}
         </View>
     );

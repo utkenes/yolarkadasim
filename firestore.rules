@@ -78,7 +78,7 @@ service cloud.firestore {
       allow create: if isSignedIn();
     }
 
-    // Uygulama İçi Sürücü-Yolcu Canlı Mesajlaşma (Sefer & Anlık Sürüş)
+    // Uygulama İçi Sürücü-Yolcu Canlı Mesajlaşma (Sefer & Anlık Sürüş & Paylaşımlı Havuz)
     match /Messages/{messageId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn()
@@ -86,6 +86,15 @@ service cloud.firestore {
         && request.resource.data.text is string
         && request.resource.data.text.size() > 0
         && request.resource.data.text.size() <= 1000;
+    }
+
+    // Canlı Harita Randevulu & Yol Üstü Paylaşımlı Yolculuk Havuzları (Base Pool Engine v2)
+    match /SharedRidePools/{poolId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.participantIds is list
+        && request.resource.data.participantIds.size() >= 1;
+      allow update: if isSignedIn();
     }
   }
 }
